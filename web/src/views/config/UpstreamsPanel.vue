@@ -178,6 +178,7 @@
                 v-else
                 v-model="row.draft"
                 :min="1"
+                :max="row.max"
                 :step="1"
                 size="small"
                 class="cfg-pool-input"
@@ -669,11 +670,17 @@ const poolConfigError = computed(() => props.poolError || null)
 /** PUT 响应: persisted + running + pending_restart, 用于"需重启"badge 渲染。 */
 const poolEditState = ref<PoolConfigEditResult | null>(null)
 const poolSaving = ref(false)
-/** 三字段编辑中草稿 (UI 状态, 不持久化)。 */
-const poolDraft = reactive<{ mootdx2_reader_limit: number; mootdx2_worker_threads: number; tdx_quant_worker_threads: number }>({
+/** 四字段编辑中草稿 (UI 状态, 不持久化)。 */
+const poolDraft = reactive<{
+  mootdx2_reader_limit: number
+  mootdx2_worker_threads: number
+  tdx_quant_worker_threads: number
+  tdx_quant_strategy_instances: number
+}>({
   mootdx2_reader_limit: 0,
   mootdx2_worker_threads: 0,
   tdx_quant_worker_threads: 0,
+  tdx_quant_strategy_instances: 0,
 })
 
 /** 草稿是否被用户动过 —— 决定新一轮快照能否覆盖它 (见下方 watcher)。 */
@@ -695,6 +702,7 @@ watch(
     poolDraft.mootdx2_reader_limit,
     poolDraft.mootdx2_worker_threads,
     poolDraft.tdx_quant_worker_threads,
+    poolDraft.tdx_quant_strategy_instances,
   ],
   () => {
     poolEditState.value = null
@@ -721,13 +729,19 @@ const canEditPool = computed(() =>
 )
 
 interface PoolRow {
-  key: 'mootdx2_reader_limit' | 'mootdx2_worker_threads' | 'tdx_quant_worker_threads'
+  key:
+    | 'mootdx2_reader_limit'
+    | 'mootdx2_worker_threads'
+    | 'tdx_quant_worker_threads'
+    | 'tdx_quant_strategy_instances'
   source: string
   value: number
   draft: number
   sourceKey: string
   sourceLabel: string
   needsRestart: boolean
+  /** 输入上限; 仅策略实例数有硬上限 (MAX_STRATEGY_INSTANCES=8)。 */
+  max?: number
 }
 
 /** 把 cfg / env / default 翻成中文标注; 后端返非预期值时保留原文。 */
@@ -738,7 +752,7 @@ function sourceLabel(s: string | undefined): string {
   return s || '代码默认'
 }
 
-/** poolConfig + poolEditState + poolDraft → 三行渲染数据。 */
+/** poolConfig + poolEditState + poolDraft → 四行渲染数据。 */
 const poolRows = computed<PoolRow[]>(() => {
   if (!poolConfig.value) return []
   const snap = poolConfig.value
@@ -771,16 +785,27 @@ const poolRows = computed<PoolRow[]>(() => {
       sourceLabel: sourceLabel(snap.sources.tdx_quant_worker_threads),
       needsRestart: Boolean(edit?.pending_restart?.tdx_quant_worker_threads),
     },
+    {
+      key: 'tdx_quant_strategy_instances',
+      source: 'tdx_quant',
+      value: snap.tdx_quant_strategy_instances,
+      draft: poolDraft.tdx_quant_strategy_instances,
+      sourceKey: snap.sources.tdx_quant_strategy_instances || 'default',
+      sourceLabel: sourceLabel(snap.sources.tdx_quant_strategy_instances),
+      needsRestart: Boolean(edit?.pending_restart?.tdx_quant_strategy_instances),
+      max: 8,
+    },
   ]
 })
 
-/** 三字段是否都被改过 (与 snapshot 比, 任一不同即 dirty)。 */
+/** 四字段是否都被改过 (与 snapshot 比, 任一不同即 dirty)。 */
 const poolDirty = computed(() => {
   if (!poolConfig.value) return false
   return (
     poolDraft.mootdx2_reader_limit !== poolConfig.value.mootdx2_reader_limit
     || poolDraft.mootdx2_worker_threads !== poolConfig.value.mootdx2_worker_threads
     || poolDraft.tdx_quant_worker_threads !== poolConfig.value.tdx_quant_worker_threads
+    || poolDraft.tdx_quant_strategy_instances !== poolConfig.value.tdx_quant_strategy_instances
   )
 })
 
@@ -796,6 +821,7 @@ function resetPoolDraft(): void {
   poolDraft.mootdx2_reader_limit = snap.mootdx2_reader_limit
   poolDraft.mootdx2_worker_threads = snap.mootdx2_worker_threads
   poolDraft.tdx_quant_worker_threads = snap.tdx_quant_worker_threads
+  poolDraft.tdx_quant_strategy_instances = snap.tdx_quant_strategy_instances
   poolEditState.value = null
   draftTouched.value = false
   void nextTick(() => { syncingDraft = false })
@@ -810,6 +836,7 @@ async function onSavePool(): Promise<void> {
         mootdx2_reader_limit: poolDraft.mootdx2_reader_limit,
         mootdx2_worker_threads: poolDraft.mootdx2_worker_threads,
         tdx_quant_worker_threads: poolDraft.tdx_quant_worker_threads,
+        tdx_quant_strategy_instances: poolDraft.tdx_quant_strategy_instances,
       },
       // revision 0 是合法初值; |"" 跳过乐观锁; 非空 Number 走检查
       { revision: typeof props.config?.version === 'number' ? props.config.version : undefined },
@@ -827,7 +854,7 @@ async function onSavePool(): Promise<void> {
       // no-op 不 emit poolConfigSaved — 与 onUpstreamConnectionSaved/
       // onFactoryUpgradeApplied 等兄弟 handler 不同: 它们即便 changed=false
       // 也 emit (revision / enabled 可能未变, 但实体行本身可能漂)。
-      // 池参数 PUT 的 no-op 路径三字段 + revision 全部相等, 父级
+      // 池参数 PUT 的 no-op 路径四字段 + revision 全部相等, 父级
       // ConfigView 跑 loadEntities/loadInterfaceTools 会是无意义的 GET;
       // 主动跳过可避免额外往返。
       ElMessage.info('池参数无变化')

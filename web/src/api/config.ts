@@ -572,6 +572,8 @@ export interface PoolConfigSnapshot {
   mootdx2_reader_limit: number
   mootdx2_worker_threads: number
   tdx_quant_worker_threads: number
+  /** TdxQuant 多策略实例数 (每实例一个 OS 子进程 + 一条 tq 连接)。 */
+  tdx_quant_strategy_instances: number
   sources: Record<string, PoolConfigSource>
   /** UNIX 秒; 控制台刷新时戳。 */
   timestamp: number
@@ -593,17 +595,18 @@ export async function getPoolConfig(): Promise<PoolConfigSnapshot> {
 // /api/config/pool — 全局池参数 PUT (落 config.db, 重启生效)
 // ---------------------------------------------------------------------------
 
-/** 池字段的 PUT 形态: 三个 int 字段 (与 PoolConfigSnapshot 同 key)。 */
+/** 池字段的 PUT 形态: 四个 int 字段 (与 PoolConfigSnapshot 同 key)。 */
 export interface PoolConfigFields {
   mootdx2_reader_limit: number
   mootdx2_worker_threads: number
   tdx_quant_worker_threads: number
+  tdx_quant_strategy_instances: number
 }
 
 /**
  * PUT /api/config/pool 成功响应。
  *
- * - ``changed=false``: 三字段全 no-op (DB 已有相同值), revision 不变。
+ * - ``changed=false``: 四字段全 no-op (DB 已有相同值), revision 不变。
  * - ``pending_restart[k]=true``: DB 中已写入新值, 但运行中进程仍是旧值
  *   (Semaphore/ThreadPool 无法运行时扩缩, 需用户主动重启 gateway);
  *   控制台折叠区据此渲染"需重启" badge 而不发第二次 GET。

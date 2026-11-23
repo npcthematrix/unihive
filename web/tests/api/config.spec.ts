@@ -44,10 +44,12 @@ describe('getPoolConfig', () => {
       mootdx2_reader_limit: 4,
       mootdx2_worker_threads: 8,
       tdx_quant_worker_threads: 10,
+      tdx_quant_strategy_instances: 2,
       sources: {
         mootdx2_reader_limit: 'cfg',
         mootdx2_worker_threads: 'env',
         tdx_quant_worker_threads: 'default',
+        tdx_quant_strategy_instances: 'cfg',
       },
       timestamp: 1738000000,
     }
@@ -65,10 +67,12 @@ describe('getPoolConfig', () => {
       mootdx2_reader_limit: 6,
       mootdx2_worker_threads: 12,
       tdx_quant_worker_threads: 16,
+      tdx_quant_strategy_instances: 4,
       sources: {
         mootdx2_reader_limit: 'default',
         mootdx2_worker_threads: 'default',
         tdx_quant_worker_threads: 'default',
+        tdx_quant_strategy_instances: 'default',
       },
       timestamp: 1738000123,
     }
@@ -95,6 +99,7 @@ describe('updatePoolConfig', () => {
     mootdx2_reader_limit: 6,
     mootdx2_worker_threads: 12,
     tdx_quant_worker_threads: 16,
+    tdx_quant_strategy_instances: 2,
   }
 
   it('PUT /api/config/pool, body 含 fields + revision', async () => {
@@ -108,12 +113,14 @@ describe('updatePoolConfig', () => {
           mootdx2_reader_limit: 'cfg',
           mootdx2_worker_threads: 'cfg',
           tdx_quant_worker_threads: 'cfg',
+          tdx_quant_strategy_instances: 'cfg',
         },
       },
       pending_restart: {
         mootdx2_reader_limit: true,
         mootdx2_worker_threads: true,
         tdx_quant_worker_threads: true,
+        tdx_quant_strategy_instances: true,
       },
     }
     h.mockHttpPut.mockResolvedValueOnce({ data: result })
@@ -130,7 +137,7 @@ describe('updatePoolConfig', () => {
 
   it('revision=undefined 时省略该字段 (不发送 revision 键)', async () => {
     h.mockHttpPut.mockResolvedValueOnce({
-      data: { changed: false, revision: 0, persisted: fields, running: { ...fields, sources: {} }, pending_restart: { mootdx2_reader_limit: false, mootdx2_worker_threads: false, tdx_quant_worker_threads: false } },
+      data: { changed: false, revision: 0, persisted: fields, running: { ...fields, sources: {} }, pending_restart: { mootdx2_reader_limit: false, mootdx2_worker_threads: false, tdx_quant_worker_threads: false, tdx_quant_strategy_instances: false } },
     })
 
     await updatePoolConfig(fields)

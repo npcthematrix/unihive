@@ -96,6 +96,7 @@ class TestApplyPoolConfigEdit:
                 "mootdx2_reader_limit": 6,
                 "mootdx2_worker_threads": 12,
                 "tdx_quant_worker_threads": 20,
+                "tdx_quant_strategy_instances": 3,
             },
         )
         # 两次 UPDATE bump rev 两次 (从 5 → 7)
@@ -118,6 +119,7 @@ class TestApplyPoolConfigEdit:
             "mootdx2_reader_limit": 2,
             "mootdx2_worker_threads": 4,
             "tdx_quant_worker_threads": 6,
+            "tdx_quant_strategy_instances": 2,
         })
         # 既有 keys 仍在
         assert store._ups["mootdx2"].config["timeout_seconds"] == 30
@@ -137,6 +139,7 @@ class TestApplyPoolConfigEdit:
             "mootdx2_reader_limit": 4,  # 同 running
             "mootdx2_worker_threads": 16,  # 不同于 running 8
             "tdx_quant_worker_threads": 10,  # 同 running
+            "tdx_quant_strategy_instances": 2,  # 不同于 running 1
         })
         assert result["pending_restart"]["mootdx2_worker_threads"] is True
         assert result["pending_restart"]["mootdx2_reader_limit"] is False
@@ -158,6 +161,7 @@ class TestApplyPoolConfigEdit:
             "mootdx2_reader_limit": 4,
             "mootdx2_worker_threads": 8,
             "tdx_quant_worker_threads": 10,
+            "tdx_quant_strategy_instances": 1,
         })
         assert result["changed"] is False
         assert all(v is False for v in result["pending_restart"].values())
@@ -184,6 +188,7 @@ class TestApplyPoolConfigEdit:
                 "mootdx2_reader_limit": 0,
                 "mootdx2_worker_threads": 8,
                 "tdx_quant_worker_threads": 10,
+                "tdx_quant_strategy_instances": 1,
             })
 
     async def test_missing_upstream_raises_key_error(self):
@@ -196,6 +201,7 @@ class TestApplyPoolConfigEdit:
                 "mootdx2_reader_limit": 4,
                 "mootdx2_worker_threads": 8,
                 "tdx_quant_worker_threads": 10,
+                "tdx_quant_strategy_instances": 1,
             })
 
     async def test_revision_conflict_surfaces(self):
@@ -214,6 +220,7 @@ class TestApplyPoolConfigEdit:
                     "mootdx2_reader_limit": 4,
                     "mootdx2_worker_threads": 8,
                     "tdx_quant_worker_threads": 10,
+                    "tdx_quant_strategy_instances": 1,
                 },
                 expected_revision=5,
             )
@@ -227,4 +234,5 @@ class TestApplyPoolConfigEdit:
                 "mootdx2_reader_limit": 4,
                 "mootdx2_worker_threads": 8,
                 "tdx_quant_worker_threads": 10,
+                "tdx_quant_strategy_instances": 1,
             })

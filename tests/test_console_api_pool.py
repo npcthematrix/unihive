@@ -119,6 +119,7 @@ class TestPoolUpdateApi:
             "mootdx2_reader_limit": 0,
             "mootdx2_worker_threads": 8,
             "tdx_quant_worker_threads": 10,
+            "tdx_quant_strategy_instances": 1,
         }}))
         assert resp.status_code == 400
 
@@ -148,6 +149,7 @@ class TestPoolUpdateApi:
             "mootdx2_reader_limit": 6,
             "mootdx2_worker_threads": 12,
             "tdx_quant_worker_threads": 16,
+            "tdx_quant_strategy_instances": 2,
         }}))
         assert resp.status_code == 200
         body = json.loads(resp.body)
@@ -179,6 +181,7 @@ class TestPoolUpdateApi:
                 "mootdx2_reader_limit": 4,
                 "mootdx2_worker_threads": 8,
                 "tdx_quant_worker_threads": 10,
+                "tdx_quant_strategy_instances": 1,
             },
             "revision": 5,  # 与 store.revision=10 不一致
         }))

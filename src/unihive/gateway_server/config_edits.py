@@ -576,6 +576,7 @@ class ConfigEditsMixin:
         "mootdx2_reader_limit": ("mootdx2", "reader_limit"),
         "mootdx2_worker_threads": ("mootdx2", "worker_threads"),
         "tdx_quant_worker_threads": ("tdx_quant", "worker_threads"),
+        "tdx_quant_strategy_instances": ("tdx_quant", "strategy_instances"),
     }
 
     async def apply_pool_config_edit(
@@ -584,12 +585,13 @@ class ConfigEditsMixin:
         *,
         expected_revision: int | None = None,
     ) -> dict:
-        """写池容量/Reader 闸门到 config.db (mootdx2 + tdx_quant 两个上游实体行)。
+        """写池容量/Reader 闸门/策略实例数到 config.db (mootdx2 + tdx_quant 实体行)。
 
-        三个字段 (mootdx2_reader_limit / mootdx2_worker_threads /
-        tdx_quant_worker_threads) 必须全部为 int ≥ 1, 否则 ``ValueError``
-        → handler 400; 任一上游缺失 → ``KeyError`` → 404; revision 过期
-        → ``RevisionConflict`` → 409。
+        四个字段 (mootdx2_reader_limit / mootdx2_worker_threads /
+        tdx_quant_worker_threads / tdx_quant_strategy_instances) 必须全部为
+        int ≥ 1 (策略实例数另受 MAX_STRATEGY_INSTANCES 上限约束), 否则
+        ``ValueError`` → handler 400; 任一上游缺失 → ``KeyError`` → 404;
+        revision 过期 → ``RevisionConflict`` → 409。
 
         落库后**不**重排 Semaphore/ThreadPool (运行时不支持扩缩), 用户
         主动重启 gateway 才生效。返回 ``persisted / running / pending_restart``
@@ -598,6 +600,7 @@ class ConfigEditsMixin:
         partial success: write #1 (mootdx2) 落库后 write #2 (tdx_quant) 撞
         409 → 整请求 409, write #1 已落库; 与 apply_upstream_edit 同语义。
         """
+        from ..models.tdx_quant_config import MAX_STRATEGY_INSTANCES
         from ..utils import console_api as _ca
 
         # 1. gate: yaml 模式不可写
@@ -619,6 +622,10 @@ class ConfigEditsMixin:
                 )
             if v < 1:
                 raise ValueError(f"pool field {k!r} must be ≥ 1 (got {v})")
+            if k == "tdx_quant_strategy_instances" and v > MAX_STRATEGY_INSTANCES:
+                raise ValueError(
+                    f"pool field {k!r} must be ≤ {MAX_STRATEGY_INSTANCES} (got {v})"
+                )
             validated[k] = v
 
         # 3. 读 bundle 一次性拿 plan_revision + 两个 upstream 实体行
@@ -666,6 +673,9 @@ class ConfigEditsMixin:
             "mootdx2_reader_limit": running_snap.get("mootdx2_reader_limit"),
             "mootdx2_worker_threads": running_snap.get("mootdx2_worker_threads"),
             "tdx_quant_worker_threads": running_snap.get("tdx_quant_worker_threads"),
+            "tdx_quant_strategy_instances": running_snap.get(
+                "tdx_quant_strategy_instances"
+            ),
         }
         pending_restart = {
             fk: (validated[fk] != running_vals[fk])
@@ -684,11 +694,13 @@ class ConfigEditsMixin:
                 "mootdx2_reader_limit": validated["mootdx2_reader_limit"],
                 "mootdx2_worker_threads": validated["mootdx2_worker_threads"],
                 "tdx_quant_worker_threads": validated["tdx_quant_worker_threads"],
+                "tdx_quant_strategy_instances": validated["tdx_quant_strategy_instances"],
             },
             "running": {
                 "mootdx2_reader_limit": running_vals["mootdx2_reader_limit"],
                 "mootdx2_worker_threads": running_vals["mootdx2_worker_threads"],
                 "tdx_quant_worker_threads": running_vals["tdx_quant_worker_threads"],
+                "tdx_quant_strategy_instances": running_vals["tdx_quant_strategy_instances"],
                 "sources": dict(running_snap.get("sources") or {}),
             },
             "pending_restart": pending_restart,

@@ -362,5 +362,6 @@ class CachedExecutionMixin:
             "mootdx2_reader_limit": pool_cfg.mootdx2_reader_limit,
             "mootdx2_worker_threads": pool_cfg.mootdx2_worker_threads,
             "tdx_quant_worker_threads": pool_cfg.tdx_quant_worker_threads,
+            "tdx_quant_strategy_instances": pool_cfg.tdx_quant_strategy_instances,
             "sources": dict(pool_cfg.sources),
         }
