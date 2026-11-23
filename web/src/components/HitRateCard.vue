@@ -99,7 +99,8 @@ withDefaults(
 
 .hitrate-meta {
   display: flex;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 4px 14px;
   font-size: 12px;
   color: var(--el-text-color-regular);
 }

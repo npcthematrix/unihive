@@ -25,7 +25,7 @@
         :fill="color"
       />
     </svg>
-    <span v-else class="sparkline-empty">采样不足</span>
+    <span v-else class="sparkline-empty">采样不足 · 需 ≥2 个采样点</span>
   </div>
 </template>
 
@@ -39,6 +39,8 @@ import { computed } from 'vue'
  * - points 支持 null: null 采样处断线, 且 x 按**全样本序号**定位 —
  *   轮询失败的时段在图上留空, 不会因过滤 null 而把时间轴压缩;
  * - 有效数据点 <2 时显示占位;
+ * - domain 固定纵轴范围: 比率序列传 [0, 1], 否则 91%→89% 的正常抖动会被
+ *   min/max 归一化画成与 91%→20% 一样高的悬崖;
  * - role=img + aria-label 给读屏用户首尾值 (默认自动生成, 可覆盖)。
  */
 const props = withDefaults(
@@ -46,12 +48,15 @@ const props = withDefaults(
     points: (number | null)[]
     color?: string
     height?: number
+    /** 固定纵轴 [下界, 上界]; 缺省按样本 min/max 自适应。 */
+    domain?: [number, number]
     /** 可选: 自定义无障碍标签; 缺省用首尾值自动生成。 */
     ariaLabel?: string
   }>(),
   {
     color: 'var(--el-color-primary)',
     height: 30,
+    domain: undefined,
     ariaLabel: undefined,
   },
 )
@@ -66,10 +71,15 @@ const geometry = computed(() => {
   const min = Math.min(...defined)
   const max = Math.max(...defined)
   // 全程等值时给 ±1 虚拟跨度, 避免画成贴顶直线
-  const span = max - min || 1
+  const [lo, hi] = props.domain ?? [min, max]
+  const span = hi - lo || 1
   const xy = (value: number, index: number): [number, number] => [
     Number(((index / (pts.length - 1)) * W).toFixed(2)),
-    Number((H - 3 - ((value - min) / span) * (H - 6)).toFixed(2)),
+    Number(
+      (
+        H - 3 - ((Math.min(hi, Math.max(lo, value)) - lo) / span) * (H - 6)
+      ).toFixed(2),
+    ),
   ]
 
   // 连续有效点各自成段; 遇 null 断开, 段间空白即故障/无数据时长。
@@ -121,7 +131,9 @@ const defaultAriaLabel = computed(() => {
 
 .sparkline-empty {
   font-size: 11px;
-  color: var(--el-text-color-placeholder);
+  /* 这是"还没数据"的说明文字而非空占位, placeholder(#a8abb2) 在 11px 下
+     只有 ~2.4:1, 提到 regular 才读得清 */
+  color: var(--el-text-color-regular);
   line-height: 30px;
 }
 </style>

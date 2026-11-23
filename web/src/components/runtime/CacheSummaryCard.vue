@@ -93,7 +93,7 @@
 import { computed } from 'vue'
 import type { CacheStats } from '@/api/status'
 import type { UpstreamMetrics, L1CacheStats } from '@/api/upstream-metrics'
-import { numOrDash } from '@/utils/number'
+import { formatCount } from '@/utils/number'
 import { useHitRate } from '@/composables/useHitRate'
 import { POLL_INTERVAL_SEC } from '@/constants/time'
 
@@ -140,7 +140,7 @@ const respStatusValueClass = computed(() => {
 })
 
 const respLiveText = computed(() =>
-  props.respCache?.enabled ? numOrDash(props.respCache.live_entries) : '—',
+  props.respCache?.enabled ? formatCount(props.respCache.live_entries) : '—',
 )
 const respToolCoverageText = computed(() => {
   if (!props.respCache?.enabled) return '—'
@@ -148,7 +148,7 @@ const respToolCoverageText = computed(() => {
   // 渲染成「0 个工具有缓存」, 与 RespCacheCard 里那条「明细加载失败」告警互相
   // 矛盾 —— 读者会以为缓存真的空了。失败一律显示 "—"。
   if (props.breakdownError) return '—'
-  return String(props.breakdownTotalTools)
+  return formatCount(props.breakdownTotalTools)
 })
 const respToolCoverageTitle = computed(() =>
   props.breakdownError
@@ -199,7 +199,9 @@ const l1StatusValueClass = computed(() => {
 const l1SizeText = computed(() => {
   const l1 = dailyL1.value
   if (l1?.size == null) return '—'
-  return l1.maxsize != null ? `${l1.size}/${l1.maxsize}` : String(l1.size)
+  return l1.maxsize != null
+    ? `${formatCount(l1.size)}/${formatCount(l1.maxsize)}`
+    : formatCount(l1.size)
 })
 
 // 命中率: 同响应缓存, 复用 useHitRate (单一来源); 停用 / 无指标 → 抑制成 "—"。
@@ -224,7 +226,7 @@ const l1ScanSizeText = computed<string>(() => {
   const top = m.top_board_l1?.size
   const unu = m.unusual_l1?.size
   if (top == null && unu == null) return '—'
-  return String((top ?? 0) + (unu ?? 0))
+  return formatCount((top ?? 0) + (unu ?? 0))
 })
 </script>
 
@@ -234,7 +236,8 @@ const l1ScanSizeText = computed<string>(() => {
 
 .card-meta {
   font-size: 11px;
-  color: var(--el-text-color-secondary);
+  /* 11px 下 secondary(#909399) 约 2.9:1, 与 MiniStat hint 同处理 */
+  color: var(--el-text-color-regular);
 }
 
 .strip-list {
@@ -270,7 +273,7 @@ const l1ScanSizeText = computed<string>(() => {
 
 .strip-sub {
   font-size: 11px;
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
 }
 
 .strip-metrics {
@@ -322,7 +325,7 @@ const l1ScanSizeText = computed<string>(() => {
 .strip-note {
   margin: 10px 2px 0;
   font-size: 11px;
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
   line-height: 1.6;
 }
 

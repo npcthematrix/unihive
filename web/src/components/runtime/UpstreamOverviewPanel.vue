@@ -158,6 +158,7 @@ import type { StatusSummary, UpstreamRow } from '@/api/status'
 import {
   rowStatus,
   sortUpstreamRows,
+  STATUS_TEXT,
   typeText,
   upstreamEmptyText,
   type UpstreamSortKey,
@@ -177,15 +178,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'refresh'): void
 }>()
-
-const STATUS_TEXT: Record<string, string> = {
-  online: '在线',
-  degraded: '降级',
-  offline: '离线',
-  configured: '就绪',
-  disabled: '已禁用',
-  unknown: '未知',
-}
 
 const filter = ref<'all' | 'healthy' | 'unhealthy'>('all')
 // L11: 与列上的 prop 一致 (行字段是 latency_ms, 旧码写 'latency')。

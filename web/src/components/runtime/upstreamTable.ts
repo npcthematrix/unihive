@@ -27,6 +27,16 @@ export const STATUS_ORDER: Record<string, number> = {
   unknown: 5,
 }
 
+/** 6 态展示文案 —— 上游总览与并发面板共用, 避免两处各写一份后漂移。 */
+export const STATUS_TEXT: Record<string, string> = {
+  online: '在线',
+  degraded: '降级',
+  offline: '离线',
+  configured: '就绪',
+  disabled: '已禁用',
+  unknown: '未知',
+}
+
 /**
  * 上游 type 的展示名 (T-B4)。
  *

@@ -79,7 +79,8 @@ const ttlText = computed(() => {
 
 .l1-sub {
   font-size: 11px;
-  color: var(--el-text-color-secondary);
+  /* 11px + secondary 只有 ~2.9:1, 与 MiniStat 的 hint 同处理: 提到 regular */
+  color: var(--el-text-color-regular);
 }
 
 .l1-items {
@@ -95,7 +96,7 @@ const ttlText = computed(() => {
 
 .l1-label {
   font-size: 11px;
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
 }
 
 .l1-value {
@@ -107,6 +108,7 @@ const ttlText = computed(() => {
 .l1-off {
   margin: 0;
   font-size: 12px;
-  color: var(--el-text-color-placeholder);
+  /* "未启用" 是说明文字, 不是空占位; placeholder 在 12px 下仅 ~2.4:1 */
+  color: var(--el-text-color-regular);
 }
 </style>

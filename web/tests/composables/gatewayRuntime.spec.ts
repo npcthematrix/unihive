@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { UpstreamMetricsResponse } from '@/api/upstream-metrics'
-import type { GatewayStatus } from '@/api/status'
+import type { GatewayStatus, UpstreamStatus } from '@/api/status'
 import type { RuntimeStats } from '@/api/runtime'
 import type {
   CacheBreakdownResponse,
@@ -85,6 +85,16 @@ const statusResponse = (pid = 111, statsPid: number | null = 111): GatewayStatus
     stats_pid: statsPid,
     timestamp: 1,
   },
+})
+
+const upstreamStatus = (over: Partial<UpstreamStatus> = {}): UpstreamStatus => ({
+  enabled: true,
+  type: 'tdx_quant',
+  description: '',
+  status: 'online',
+  latency_ms: 1,
+  last_error: null,
+  ...over,
 })
 
 const runtimeResponse: RuntimeStats = {
@@ -200,6 +210,119 @@ describe('useGatewayRuntime — 三源独立结算', () => {
   })
 })
 
+describe('useGatewayRuntime — F2: 停用上游', () => {
+  test('第二轮起不再请求停用上游的 metrics', async () => {
+    const status = statusResponse()
+    status.upstreams = { tdx_quant: upstreamStatus({ enabled: false, status: 'disabled' }) }
+    vi.mocked(getStatus).mockResolvedValue(status)
+    const rt = useGatewayRuntime({ lifecycle: false })
+
+    // 首轮 status 尚未返回, 按启用处理 (宁多打一次)
+    await rt.load()
+    vi.mocked(getUpstreamMetrics).mockClear()
+
+    await rt.load()
+
+    expect(vi.mocked(getUpstreamMetrics).mock.calls.map((c) => c[0]))
+      .toEqual(['mootdx2', 'thsdk'])
+    expect(rt.tdxQuantLoadError.value).toBe('')
+  })
+
+  test('首轮停用上游返回 404 时按 status 复位, 不残留告警', async () => {
+    const status = statusResponse()
+    status.upstreams = { thsdk: upstreamStatus({ enabled: false, status: 'disabled' }) }
+    vi.mocked(getStatus).mockResolvedValue(status)
+    vi.mocked(getUpstreamMetrics).mockImplementation(async (name: string) => {
+      if (name === 'thsdk') throw new Error("upstream 'thsdk' not registered")
+      return metricsResponse
+    })
+    const rt = useGatewayRuntime({ lifecycle: false })
+
+    await rt.load()
+
+    expect(rt.thsdkLoadError.value).toBe('')
+    expect(rt.loadError.value).toBe('')
+  })
+
+  test('快采同样跳过停用上游', async () => {
+    const status = statusResponse()
+    status.upstreams = { tdx_quant: upstreamStatus({ enabled: false, status: 'disabled' }) }
+    vi.mocked(getStatus).mockResolvedValue(status)
+    const rt = useGatewayRuntime({ lifecycle: false })
+    await rt.load()
+    vi.mocked(getUpstreamMetrics).mockClear()
+
+    await rt.loadComponentMetrics()
+
+    expect(vi.mocked(getUpstreamMetrics).mock.calls.map((c) => c[0]))
+      .toEqual(['mootdx2', 'thsdk'])
+  })
+})
+
+describe('useGatewayRuntime — F3: 组件采样时刻', () => {
+  test('只在组件真实返回时刷新, 失败不前进', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000)
+    const rt = useGatewayRuntime({ lifecycle: false })
+    expect(rt.componentSampleAt.value).toBe(0)
+
+    await rt.load()
+    expect(rt.componentSampleAt.value).toBe(1_700_000_000)
+
+    now.mockReturnValue(1_700_000_100_000)
+    vi.mocked(getUpstreamMetrics).mockRejectedValue(new Error('boom'))
+    await rt.load()
+    expect(rt.componentSampleAt.value).toBe(1_700_000_000)
+
+    now.mockRestore()
+  })
+})
+
+describe('useGatewayRuntime — F4/F8: 快照序号与错误归属', () => {
+  test('慢请求的旧快照不能覆盖后发出的新快照', async () => {
+    const rt = useGatewayRuntime({ lifecycle: false })
+    let resolveSlow!: (v: UpstreamMetricsResponse) => void
+    const slow = new Promise<UpstreamMetricsResponse>((resolve) => {
+      resolveSlow = resolve
+    })
+    vi.mocked(getUpstreamMetrics).mockImplementation((name) =>
+      name === 'mootdx2' ? slow : Promise.resolve(metricsResponse))
+
+    const slowLoad = rt.load()
+
+    const fresh: UpstreamMetricsResponse = {
+      ...metricsResponse,
+      metrics: {
+        ...metricsResponse.metrics,
+        daily_l1: { ...metricsResponse.metrics.daily_l1!, size: 99 },
+      },
+    }
+    vi.mocked(getUpstreamMetrics).mockImplementation((name) =>
+      name === 'mootdx2' ? Promise.resolve(fresh) : Promise.resolve(metricsResponse))
+    await rt.loadComponentMetrics()
+    expect(rt.metrics.value?.daily_l1?.size).toBe(99)
+
+    resolveSlow({
+      ...metricsResponse,
+      metrics: {
+        ...metricsResponse.metrics,
+        daily_l1: { ...metricsResponse.metrics.daily_l1!, size: 1 },
+      },
+    })
+    await slowLoad
+
+    expect(rt.metrics.value?.daily_l1?.size).toBe(99)
+  })
+
+  test('组件错误带组件名前缀, 聚合后仍有主语', async () => {
+    vi.mocked(getUpstreamMetrics).mockRejectedValueOnce(new Error("upstream 'mootdx2' not registered"))
+    const rt = useGatewayRuntime({ lifecycle: false })
+
+    await rt.load()
+
+    expect(rt.l1LoadError.value).toBe("MooTDX2: upstream 'mootdx2' not registered")
+  })
+})
+
 describe('useGatewayRuntime — 异进程 stats 抑制', () => {
   test('stats_pid 与网关 pid 不同: 命中率不进序列, foreign 标记为 true', async () => {
     vi.mocked(getStatus).mockResolvedValueOnce(statusResponse(111, 999))
@@ -264,6 +387,8 @@ describe('useGatewayRuntime — breakdown 降频与静默', () => {
     expect(getCacheToolBreakdown).toHaveBeenCalledTimes(1)
     expect(rt.breakdownRows.value[0]?.tool).toBe('tool_a')
     expect(rt.breakdownTotalTools.value).toBe(1)
+    // F5: 明细自己的刷新时刻 —— 表格 60s 一刷, 与 10s 的统计不同步
+    expect(rt.breakdownUpdatedAt.value).toBeGreaterThan(0)
 
     for (let i = 0; i < 4; i += 1) {
       await rt.load() // 第 2-5 轮
@@ -308,11 +433,14 @@ describe('useGatewayRuntime — breakdown 降频与静默', () => {
   test('breakdown 请求失败保留旧行不空表', async () => {
     const rt = useGatewayRuntime({ lifecycle: false })
     await rt.load()
+    const firstAt = rt.breakdownUpdatedAt.value
     vi.mocked(getCacheToolBreakdown)
       .mockRejectedValueOnce(new Error('no route'))
 
     await rt.load(true) // 手动 = 必刷
     expect(rt.breakdownRows.value[0]?.tool).toBe('tool_a')
+    // 失败不推进时间戳, 卡片上的「明细更新于 X 前」才会继续变大
+    expect(rt.breakdownUpdatedAt.value).toBe(firstAt)
   })
 })
 
@@ -436,9 +564,9 @@ describe('useGatewayRuntime — 回归 (M8): 快采失败必须可见', () => {
     // 条形图静默冻结在最后一次成功值上。
     expect(rt.l1LoadError.value).toContain('l1 down')
     expect(rt.thsdkLoadError.value).toContain('thsdk down')
-    // tdx_quant 与主 load() 同策略: 非首屏关键源, 不挂告警
+    // M1: tdx_quant 与另两源同策略, 失败也挂 tdxQuantLoadError 并计入聚合
+    expect(rt.tdxQuantLoadError.value).toContain('tdx down')
     expect(rt.loadError.value).toContain('l1 down')
-    expect(rt.loadError.value).not.toContain('tdx down')
     // 保留旧值不闪空
     expect(rt.metrics.value).toBeNull()
 
@@ -446,7 +574,39 @@ describe('useGatewayRuntime — 回归 (M8): 快采失败必须可见', () => {
 
     expect(rt.l1LoadError.value).toBe('')
     expect(rt.thsdkLoadError.value).toBe('')
+    expect(rt.tdxQuantLoadError.value).toBe('')
     expect(rt.metrics.value?.daily_l1?.size).toBe(3)
+  })
+
+  test('M1: 只有 tdx_quant 失败时, 聚合 loadError 也要报它', async () => {
+    const rt = useGatewayRuntime({ lifecycle: false })
+    vi.mocked(getUpstreamMetrics)
+      .mockResolvedValueOnce({ upstream: 'mootdx2', metrics: {}, timestamp: 1 }) // mootdx2
+      .mockResolvedValueOnce({ upstream: 'thsdk', metrics: {}, timestamp: 1 } as never) // thsdk
+      .mockRejectedValueOnce(new Error('tdx down')) // tdx_quant
+
+    await rt.loadComponentMetrics()
+
+    expect(rt.tdxQuantLoadError.value).toContain('tdx down')
+    expect(rt.loadError.value).toContain('tdx down')
+  })
+
+  test('M1: 主轮询里 tdx_quant / thsdk 失败保留旧值, 不置 null 伪装成「未采样」', async () => {
+    const rt = useGatewayRuntime({ lifecycle: false })
+    await rt.loadComponentMetrics()
+    const tdxBefore = rt.tdxQuantMetrics.value
+    const thsdkBefore = rt.thsdkMetrics.value
+
+    vi.mocked(getUpstreamMetrics)
+      .mockResolvedValueOnce({ upstream: 'mootdx2', metrics: {}, timestamp: 1 }) // mootdx2
+      .mockRejectedValueOnce(new Error('thsdk down')) // thsdk
+      .mockRejectedValueOnce(new Error('tdx down')) // tdx_quant
+    await rt.load(true)
+
+    expect(rt.tdxQuantMetrics.value).toBe(tdxBefore)
+    expect(rt.thsdkMetrics.value).toBe(thsdkBefore)
+    expect(rt.tdxQuantLoadError.value).toContain('tdx down')
+    expect(rt.thsdkLoadError.value).toContain('thsdk down')
   })
 })
 

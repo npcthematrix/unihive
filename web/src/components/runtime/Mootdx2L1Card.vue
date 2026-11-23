@@ -5,8 +5,19 @@
       <div class="card-toolbar">
         <h2 class="card-title">
           MooTDX2 L1 缓存 <small class="sub">日K · 板块/异动 L1</small>
+          <!-- L1: 状态从 18px 粗体的整格挪到标题行 -->
+          <span class="card-state" :class="statusValueClass">
+            <span class="status-dot" :class="statusDotClass" aria-hidden="true" />
+            {{ statusText }}
+          </span>
         </h2>
-        <el-button size="small" :loading="resetLoading" @click="emit('reset')">
+        <el-button
+          size="small"
+          :loading="resetLoading"
+          :disabled="!dailyL1?.enabled"
+          :title="resetHint"
+          @click="emit('reset')"
+        >
           重置 L1 缓存
         </el-button>
       </div>
@@ -28,46 +39,43 @@
         :color="hr.color.value"
         :tier="hr.tier.value"
         :tier-label="hr.tierLabel.value"
-        :hits="dailyL1?.hits ?? '—'"
-        :misses="dailyL1?.misses ?? '—'"
+        :hits="formatCount(dailyL1?.hits)"
+        :misses="formatCount(dailyL1?.misses)"
         :hint="hitRateHint"
       />
 
-      <MiniStat label="状态">
-        <template #value>
-          <!-- M4: 装饰点 aria-hidden -->
-          <span class="status-dot" :class="statusDotClass" aria-hidden="true" />
-          <span :class="statusValueClass">{{ statusText }}</span>
-        </template>
-      </MiniStat>
-
-      <MiniStat
-        label="当前 size"
-        :value="sizeText"
-        :hint="sizeHint"
-      />
-      <MiniStat
-        label="并发上限"
-        :value="semaphoreText"
-        hint="Reader 并发控制"
-      />
+      <MiniStat label="当前 size" :value="sizeText" :hint="sizeHint" />
       <MiniStat label="TTL" :value="ttlText" hint="到次日 9:00" />
-      <MiniStat label="总请求数" :value="metrics?.total_requests ?? '—'" />
-      <MiniStat label="扫描 L1 条目" :value="scanL1Size" hint="板块 + 异动" />
+      <MiniStat label="L1 请求数" :value="l1RequestsText" hint="命中 + 未命中" />
+      <MiniStat label="剩余容量" :value="remainingText" hint="满后 LRU 淘汰" />
+      <MiniStat
+        label="上游总请求"
+        :value="formatCount(metrics?.total_requests)"
+        hint="全部工具调用 · 非 L1"
+      />
+      <MiniStat
+        label="启用槽"
+        :value="enabledSlotsText"
+        :hint="enabledSlotsHint"
+      />
     </div>
 
+    <p class="trend-caption">{{ trendCaption }}</p>
     <div class="trend-grid">
       <!-- M5: 命中率统一 success 绿 (与 RespCacheCard 同), 计数类用 primary 蓝 / warning 橙 -->
       <TrendRow
         label="命中率趋势"
         :points="rateSeries"
         color="var(--el-color-success)"
+        :domain="RATE_DOMAIN"
+        :current="rateCurrent"
         :chart-aria-label="rateAria('L1 命中率', rateSeries)"
       />
       <TrendRow
         label="缓存 size"
         :points="sizeSeries"
         color="var(--el-color-primary)"
+        :current="sizeCurrent"
         :chart-aria-label="countAria('L1 缓存条目', sizeSeries)"
       />
     </div>
@@ -106,7 +114,16 @@
 <script setup lang="ts">
 import { computed, toRef } from 'vue'
 import type { UpstreamMetrics, L1CacheStats } from '@/api/upstream-metrics'
-import { formatTtl, rateAria, countAria } from '@/utils/number'
+import {
+  formatCount,
+  formatPercent,
+  formatTtl,
+  definedPoints,
+  rateAria,
+  countAria,
+} from '@/utils/number'
+import { formatCountdown } from '@/utils/market-session'
+import { POLL_INTERVAL_SEC, TREND_WINDOW_SEC } from '@/constants/time'
 import { useHitRate } from '@/composables/useHitRate'
 import HitRateCard from '@/components/HitRateCard.vue'
 import MiniStat from '@/components/MiniStat.vue'
@@ -153,44 +170,94 @@ const hitRateHint = computed(() => {
   const l1 = dailyL1.value
   if (!l1?.enabled) return l1 ? '缓存已停用' : '尚未拉到指标'
   const total = (l1.hits ?? 0) + (l1.misses ?? 0)
+  // F1: 与响应缓存同口径 —— 自进程启动累计, 不是近期窗口。
   return total > 0
-    ? `共 ${total} 次请求 · 同 key 并发只计一次`
+    ? `自启动累计 ${formatCount(total)} 次请求 · 同 key 并发只计一次`
     : '网关启动后累计 (尚未请求)'
+})
+
+// F7: L1 未启用 / 指标未到时按钮不可点, 否则必然报错 toast。
+const resetHint = computed(() => {
+  if (props.resetLoading) return '重置进行中'
+  if (!dailyL1.value) return '指标尚未加载'
+  return dailyL1.value.enabled
+    ? '清空全部 L1 槽 (日K/板块/异动/指数/搜索/ATR)'
+    : 'L1 未启用'
 })
 
 const sizeText = computed(() => {
   // 指标未加载/失败时不展示数字, 也不拿 2048 编造上限
   const size = dailyL1.value?.size
-  return size == null ? '—' : String(size)
+  return size == null ? '—' : formatCount(size)
 })
 
 const sizeHint = computed(() => {
   const maxsize = dailyL1.value?.maxsize
-  return maxsize != null ? `/ ${maxsize} 上限` : undefined
+  return maxsize != null ? `/ ${formatCount(maxsize)} 上限` : undefined
 })
 
-const semaphoreText = computed(() => {
-  const l1 = dailyL1.value
-  if (!l1) return '—'
-  return l1.reader_semaphore_limit ?? '—'
-})
-
+// F2: daily_l1 的 ttl_seconds 是后端每次重算的"到次日 9:00 剩余秒数",
+// 用 formatTtl 会向下取整成整小时, 倒计时语义完全丢失 → 改用 formatCountdown。
 const ttlText = computed(() => {
   const ttl = dailyL1.value?.ttl_seconds
-  return ttl == null ? '—' : formatTtl(ttl)
+  return ttl == null ? '—' : formatCountdown(ttl)
 })
 
-const scanL1Size = computed<number | string>(() => {
-  // M2: metrics 未加载 / 两扫描块 size 皆 null → '—', 不把缺失伪装成空 0。
+// L3: 这张卡上的"请求"有三个量级不同的数, 必须分开命名 ——
+// total_requests 是上游全部工具调用, hits+misses 才是 L1 的查询次数。
+const l1RequestsText = computed(() => {
+  const l1 = dailyL1.value
+  if (l1 == null) return '—'
+  return formatCount((l1.hits ?? 0) + (l1.misses ?? 0))
+})
+
+// L2: 原「扫描 L1 条目」= 下方两个 L1CacheBlock 条目之和, 同屏重复且可自行相加。
+// 改为"距离淘汰还有多少", 是两个块都没有的量。
+const remainingText = computed(() => {
+  const l1 = dailyL1.value
+  if (l1?.size == null || l1.maxsize == null) return '—'
+  return formatCount(Math.max(0, l1.maxsize - l1.size))
+})
+
+/** L1 槽全集 (顺序即说明文案顺序), 用于「启用槽 N/6」。 */
+const L1_SLOT_KEYS = [
+  'daily_l1',
+  'top_board_l1',
+  'unusual_l1',
+  'index_kline_l1',
+  'search_l1',
+  'indicator_atr_l1',
+] as const
+
+const enabledSlotsText = computed(() => {
   const m = props.metrics
   if (m == null) return '—'
-  const top = m.top_board_l1?.size
-  const unu = m.unusual_l1?.size
-  if (top == null && unu == null) return '—'
-  return (top ?? 0) + (unu ?? 0)
+  const enabled = L1_SLOT_KEYS.filter((key) => m[key]?.enabled).length
+  return `${enabled}/${L1_SLOT_KEYS.length}`
 })
 
-// 扫描 L1 块副标题: TTL 取实时指标, 不再硬编码 "10s 档"
+const enabledSlotsHint = '日K/板块/异动/指数/搜索/ATR'
+
+// F1: 趋势窗口由常量派生。
+const trendCaption = computed(() => {
+  const minutes = Math.round(TREND_WINDOW_SEC / 60)
+  const window = minutes >= 1 ? `近 ${minutes} 分钟` : `近 ${TREND_WINDOW_SEC} 秒`
+  return `${window} · 每 ${POLL_INTERVAL_SEC}s 采样`
+})
+
+const RATE_DOMAIN: [number, number] = [0, 1]
+const rateCurrent = computed(() => {
+  const last = definedPoints(props.rateSeries).at(-1)
+  return last == null ? undefined : formatPercent(last)
+})
+const sizeCurrent = computed(() => {
+  const last = definedPoints(props.sizeSeries).at(-1)
+  return last == null ? undefined : formatCount(last)
+})
+
+// 扫描 L1 块副标题: TTL 取实时指标, 不再硬编码 "10s 档"。
+// 这两个槽是固定档 (10s / 60s), 用紧凑的 formatTtl; 只有日K 的"到次日 9:00"
+// 才是真正的倒计时, 走 formatCountdown。
 function blockSub(prefix: string, stats?: L1CacheStats): string {
   const ttl = stats?.ttl_seconds
   return `${prefix} · ${ttl != null ? formatTtl(ttl) : '固定档'}`
@@ -215,10 +282,23 @@ function blockSub(prefix: string, stats?: L1CacheStats): string {
 
 /* .status-dot 系列 已上提全局 */
 
-/* .on/.off 着色必须用 :slotted: 父 scope 的 .mini-value 在 MiniStat 内部, 跨组件 scope 隔离让普通后代选择器失效 */
-:slotted(.on) { color: var(--el-color-success); }
-:slotted(.off) { color: var(--el-text-color-secondary); }
-:slotted(.unknown) { color: var(--el-text-color-placeholder); }
+/* 状态文字着色: 元素现在直接在本组件模板里 (不再经 MiniStat 的 #value 插槽),
+   故用普通 scoped 规则而非 :slotted。 */
+.card-state.on { color: var(--el-color-success); font-weight: 600; }
+.card-state.off { color: var(--el-text-color-secondary); }
+.card-state.unknown { color: var(--el-text-color-placeholder); }
+
+/* 趋势窗口说明: 两行趋势共用一条 */
+.trend-caption {
+  margin: 12px 2px 0;
+  font-size: 11px;
+  color: var(--el-text-color-regular);
+}
+
+/* 说明紧跟趋势, 收掉 .trend-grid 的全局上边距 */
+.trend-grid {
+  margin-top: 6px;
+}
 
 /* 折叠的配置常量 */
 .constants-details {

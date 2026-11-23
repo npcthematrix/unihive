@@ -13,3 +13,10 @@ export const POLL_INTERVAL_SEC = Math.round(POLL_INTERVAL_MS / 1000)
 /** 「并发」标签的快速采样间隔 (ms) — 历史K线突发 <1s, 10s 粗粒度抓不到。
  *  与主轮询同受页头「自动刷新」开关和 document.hidden 约束。 */
 export const FAST_POLL_INTERVAL_MS = 2_500
+
+/** 趋势采样环容量 (点) — 缓存卡的 Sparkline 与 composable 共用同一常量,
+ *  避免"序列留 60 点、图例写别的窗口"两处漂移。 */
+export const TREND_SAMPLES = 60
+
+/** 趋势覆盖的时长 (sec) — 由容量 × 轮询间隔派生, 供卡片标注「近 N 分钟」。 */
+export const TREND_WINDOW_SEC = TREND_SAMPLES * POLL_INTERVAL_SEC

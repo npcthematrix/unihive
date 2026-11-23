@@ -718,6 +718,10 @@ def get_cache_breakdown(limit: int = 20) -> dict:
 
     返回 ``{"tools": Top N 行, "total_tools": 有缓存条目的工具总数}`` —
     占比分母要用全库总条目, 截断提示要用工具总数, 都不能从 Top N 行反推。
+
+    每行含 ``entries`` / ``live`` / ``expired``: 三者口径与
+    ``_query_cache_row_counts`` 一致 (expired 只统计 expires_at 已过期的行,
+    不含 null_expiry 的历史冻结行), 前端据此排序列出"过期最多的工具"。
     """
     import sqlite3
 
@@ -733,7 +737,9 @@ def get_cache_breakdown(limit: int = 20) -> dict:
                      ELSE key END AS tool,
                 COUNT(*) AS entries,
                 COALESCE(SUM(CASE WHEN expires_at IS NOT NULL AND expires_at > :now
-                                  THEN 1 ELSE 0 END), 0) AS live
+                                  THEN 1 ELSE 0 END), 0) AS live,
+                COALESCE(SUM(CASE WHEN expires_at IS NOT NULL AND expires_at < :now
+                                  THEN 1 ELSE 0 END), 0) AS expired
             FROM cache
             GROUP BY tool
             ORDER BY entries DESC
@@ -742,8 +748,13 @@ def get_cache_breakdown(limit: int = 20) -> dict:
             {"now": now_ts, "lim": limit},
         )
         tools = [
-            {"tool": tool, "entries": entries, "live": live}
-            for tool, entries, live in cur.fetchall()
+            {
+                "tool": tool,
+                "entries": entries,
+                "live": live,
+                "expired": expired,
+            }
+            for tool, entries, live, expired in cur.fetchall()
         ]
         cur.execute(
             """
@@ -1546,7 +1557,8 @@ async def pool_config_api(req: "Request") -> "JSONResponse":
     """GET /api/runtime/pool-config — per-source 池配置 (启动期一次性)。
 
     返回 mootdx2_reader_limit / mootdx2_worker_threads /
-    tdx_quant_worker_threads + sources (每字段 cfg/env/default 来源标注);
+    tdx_quant_worker_threads / tdx_quant_strategy_instances + sources
+    (每字段 cfg/env/default 来源标注);
     控制台配置信息页"全局池参数"卡片只读展示用, 运行时改需重启。
     503 = 网关未初始化 (yaml 预检失败等极端情形); 404 = 池配置尚未装配。
     """
@@ -1566,16 +1578,17 @@ async def pool_config_api(req: "Request") -> "JSONResponse":
 
 
 async def config_pool_update_api(req: "Request") -> "JSONResponse":
-    """PUT /api/config/pool — 写池容量/Reader 闸门到 config.db (需重启生效)。
+    """PUT /api/config/pool — 写池容量/Reader 闸门/策略实例数到 config.db (需重启生效)。
 
     body: ``{"fields": {"mootdx2_reader_limit": int,
                         "mootdx2_worker_threads": int,
-                        "tdx_quant_worker_threads": int},
+                        "tdx_quant_worker_threads": int,
+                        "tdx_quant_strategy_instances": int},
             "revision"?: int}``
 
     状态码:
       200: 落库成功 (changed=false 为 no-op, body 含 persisted/running/pending_restart)
-      400: fields 形态/范围错 (缺键 / 非 int / <1)
+      400: fields 形态/范围错 (缺键 / 非 int / <1 / 策略实例数 > 上限)
       404: mootdx2 或 tdx_quant 上游缺失
       409: revision 过期 (与并发编辑冲突)
       503: yaml 模式 / GatewayServer 未注入

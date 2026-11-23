@@ -6,6 +6,8 @@ export interface CacheToolBreakdownRow {
   entries: number
   /** 其中未过期条目数 */
   live: number
+  /** 其中已过期条目数 (不含 expires_at IS NULL 的历史冻结行) */
+  expired?: number
 }
 
 export interface CacheBreakdownResponse {

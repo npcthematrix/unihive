@@ -32,6 +32,9 @@ export interface ExecutorSnapshot {
   total?: number
   /** 历史峰值并发 (仅 client 层追踪时存在)。 */
   peak?: number
+  /** 在限频锁外等待的调用数 (仅 THSDK 上报; 其它池的串行化在 executor 队列上,
+   * 队列本身即 queued)。 */
+  waiters?: number
 }
 
 /** Reader 并发闸门 (信号量)。 */
@@ -79,12 +82,22 @@ export interface UpstreamMetrics {
   daily_l1?: L1CacheStats
   top_board_l1?: L1CacheStats
   unusual_l1?: L1CacheStats
+  /** 以下为单 symbol 工具 L1 槽 (mootdx2 Round-3 Batch 2)。 */
+  index_kline_l1?: L1CacheStats
+  search_l1?: L1CacheStats
+  indicator_atr_l1?: L1CacheStats
   /** tdx_quant: 同时进入 DLL/子进程 RPC 的闸门。 */
   call_limit?: number
   call_inflight?: number
   /** tdx_quant: 官方多策略实例数。>1 时父进程不加载 DLL。 */
   strategy_instances?: number
   strategy_pool?: StrategyPoolSnapshot | null
+  /** tdx_quant: 正在排空在途调用, 新请求会被拒绝。 */
+  draining?: boolean
+  /** tdx_quant: 熔断/槽位冷却剩余秒数。 */
+  cooldown_remaining_sec?: number
+  /** tdx_quant: 终端侧端口是否可达 (get_metrics 实时探测)。 */
+  port_reachable?: boolean
   [k: string]: unknown
 }
 

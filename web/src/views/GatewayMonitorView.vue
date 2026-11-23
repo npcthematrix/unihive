@@ -52,7 +52,11 @@
           <!-- 排队数徽标: 只在并发标签上, 且有排队时才出现。chip 样式与
                「配置信息」的计数角标共用 (main.css .cfg-subtab-count.is-attention),
                但语义不同 —— 那边灰底是条目总数, 这里告警色才是「有待处理」。 -->
-          <span v-if="tab.key === 'pipeline' && totalQueued > 0" class="cfg-subtab-count is-attention">
+          <span
+            v-if="tab.key === 'pipeline' && totalQueued > 0"
+            class="cfg-subtab-count is-attention"
+            :title="`排队 ${queuedCount} · 等待 ${waiterCount}`"
+          >
             {{ totalQueued }}
           </span>
         </button>
@@ -145,7 +149,15 @@
         tabindex="0"
         aria-labelledby="monitor-tab-pipeline"
       >
-        <PipelinePanel :mootdx="metrics" :tdx-quant="tdxQuantMetrics" :thsdk="thsdkMetrics" />
+        <PipelinePanel
+          :mootdx="metrics"
+          :tdx-quant="tdxQuantMetrics"
+          :thsdk="thsdkMetrics"
+          :upstreams="gatewayStatus?.upstreams"
+          :sampled-at="componentSampleAt"
+          :auto-refresh="autoRefresh"
+          :load-error="pipelineLoadError"
+        />
       </section>
 
       <!-- ===== 缓存 ===== -->
@@ -218,6 +230,8 @@
             :breakdown-loading="breakdownTableLoading"
             :breakdown-total-tools="breakdownTotalTools"
             :breakdown-error="breakdownLoadError"
+            :breakdown-updated-at="breakdownUpdatedAt"
+            :now-sec="nowSec"
             :cleanup-loading="cleanupLoading"
             :vacuum-loading="vacuumLoading"
             :clear-loading="clearLoading"
@@ -301,10 +315,13 @@ const {
   loadError,
   l1LoadError,
   respLoadError,
+  thsdkLoadError,
+  tdxQuantLoadError,
   runtimeLoadError,
   initialLoading,
   manualLoading,
   statsFromForeignProcess,
+  componentSampleAt,
   autoRefresh,
   nowSec,
   ageSec,
@@ -317,6 +334,7 @@ const {
   breakdownTotalTools,
   breakdownTableLoading,
   breakdownLoadError,
+  breakdownUpdatedAt,
   resetL1Loading,
   cleanupLoading,
   vacuumLoading,
@@ -342,7 +360,8 @@ const session = computed(() => marketSession(new Date(nowSec.value * 1000)))
 const autoRefreshHint = computed(
   () =>
     `每 ${POLL_INTERVAL_SEC} 秒自动刷新 网关进程 / 并发 / 缓存 / 错误跟踪；`
-    + `「并发」标签另按 ${FAST_POLL_INTERVAL_MS / 1000} 秒快采线程池快照。`
+    + `「并发」标签另按 ${FAST_POLL_INTERVAL_MS / 1000} 秒快采线程池快照,`
+    + '关闭后进入该标签仍会补采一次。'
     + '「上游总览」是手动快照, 请用该标签内的刷新按钮。',
 )
 
@@ -508,10 +527,14 @@ function stopFastPoll(): void {
  */
 function syncFastPoll(): void {
   stopFastPoll()
-  const want = activeTab.value === 'pipeline' && autoRefresh.value
+  const onPipelineTab = activeTab.value === 'pipeline'
+  const want = onPipelineTab && autoRefresh.value
   fastPollActive.value = want
-  if (!want) return
+  if (!onPipelineTab) return
+  // F3: 切入标签即补采一次, 与自动刷新开关无关。否则关掉开关后进入本标签
+  // 只能看到上一次 10s 轮询的旧值, 面板却宣称"实时"。
   void loadComponentMetrics()
+  if (!want) return
   fastTimer = setInterval(() => {
     if (typeof document !== 'undefined' && document.hidden) return
     void loadComponentMetrics()
@@ -607,22 +630,36 @@ const runtimeFrozenText = computed(() =>
 )
 
 /**
- * L9: 「并发」标签徽标 = 各层 queued + waiters 之和, 与 PipelinePanel 里每张卡
- * summary 的 busy 口径逐项对齐:
+ * L9/F10: 「并发」标签徽标 = 各层 queued + waiters 之和, 与 PipelinePanel 里每张卡
+ * summary 的口径逐项对齐:
  *   MooTDX2   = thread_pool.queued + reader_gate.waiters  (闸门无队列, 只有等待者)
  *   TDX 量化  = thread_pool.queued                        (策略池/DLL 闸门不上报排队)
- *   THSDK     = worker_pool.queued                        (单 worker 池无等待者字段)
- * PipelinePanel 新增任何带 queued/waiters 的层时, 这里必须同步加一项, 否则徽标
- * 会比面板内显示的排队数小 —— 两处都是"当前有多少在等", 不该读出两个值。
+ *   THSDK     = worker_pool.waiters                       (积压在限频锁上, executor 队列恒空)
+ * 徽标只给总数, 悬停用 title 拆开排队/等待 —— 两者是不同的请求, 合成一个数后
+ * 和面板里任何单个数字都对不上。
  */
-const totalQueued = computed(() => {
-  const mootdxQueued =
-    (metrics.value?.thread_pool?.queued ?? 0)
-    + (metrics.value?.reader_gate?.waiters ?? 0)
-  const tdxQuantQueued = tdxQuantMetrics.value?.thread_pool?.queued ?? 0
-  const thsdkQueued = thsdkMetrics.value?.worker_pool?.queued ?? 0
-  return mootdxQueued + tdxQuantQueued + thsdkQueued
+/** M2: 并发标签只关心三个组件指标源的失败 (不含缓存/运行态), 汇总后传给面板。 */
+const pipelineLoadError = computed(() =>
+  [l1LoadError.value, thsdkLoadError.value, tdxQuantLoadError.value]
+    .filter(Boolean)
+    .join('；'),
+)
+
+const queuedCount = computed(() => {
+  // F2: 停用上游的指标会冻结在最后一次成功值, 不能继续计入徽标。
+  const ups = gatewayStatus.value?.upstreams
+  return (ups?.mootdx2?.enabled === false ? 0 : metrics.value?.thread_pool?.queued ?? 0)
+    + (ups?.tdx_quant?.enabled === false ? 0 : tdxQuantMetrics.value?.thread_pool?.queued ?? 0)
+    + (ups?.thsdk?.enabled === false ? 0 : thsdkMetrics.value?.worker_pool?.queued ?? 0)
 })
+
+const waiterCount = computed(() => {
+  const ups = gatewayStatus.value?.upstreams
+  return (ups?.mootdx2?.enabled === false ? 0 : metrics.value?.reader_gate?.waiters ?? 0)
+    + (ups?.thsdk?.enabled === false ? 0 : thsdkMetrics.value?.worker_pool?.waiters ?? 0)
+})
+
+const totalQueued = computed(() => queuedCount.value + waiterCount.value)
 </script>
 
 <style scoped>

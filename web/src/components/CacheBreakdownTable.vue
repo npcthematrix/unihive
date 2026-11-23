@@ -11,14 +11,19 @@
         <code class="tool-code">{{ row.tool }}</code>
       </template>
     </el-table-column>
-    <el-table-column label="条目" width="90" align="right">
+    <el-table-column prop="entries" label="条目" width="96" align="right" sortable>
       <template #default="{ row }">
-        <span class="num">{{ row.entries }}</span>
+        <span class="num">{{ formatCount(row.entries) }}</span>
       </template>
     </el-table-column>
-    <el-table-column label="活跃" width="90" align="right">
+    <el-table-column prop="live" label="活跃" width="96" align="right" sortable>
       <template #default="{ row }">
-        <span class="num">{{ row.live }}</span>
+        <span class="num">{{ formatCount(row.live) }}</span>
+      </template>
+    </el-table-column>
+    <el-table-column prop="expired" label="过期" width="96" align="right" sortable>
+      <template #default="{ row }">
+        <span class="num">{{ formatCount(row.expired) }}</span>
       </template>
     </el-table-column>
     <el-table-column label="占条目总数" min-width="160">
@@ -29,7 +34,7 @@
             :stroke-width="6"
             :show-text="false"
           />
-          <span class="share-text">{{ sharePct(row).toFixed(1) }}%</span>
+          <span class="share-text">{{ formatSharePct(sharePct(row)) }}</span>
         </div>
       </template>
     </el-table-column>
@@ -39,6 +44,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { CacheToolBreakdownRow } from '@/api/cache'
+import { formatCount, formatSharePct } from '@/utils/number'
 
 /** 响应缓存按工具的条目分布表 (GET /api/cache/tool-breakdown)。 */
 const props = defineProps<{
@@ -58,9 +64,10 @@ const totalEntries = computed(() =>
     : rowsTotal.value,
 )
 
+/** 原始占比 (不预先 toFixed): 保留小数, 让 formatSharePct 能识别"有但极小"。 */
 function sharePct(row: CacheToolBreakdownRow): number {
   const total = totalEntries.value
-  return total > 0 ? Number(((row.entries / total) * 100).toFixed(1)) : 0
+  return total > 0 ? (row.entries / total) * 100 : 0
 }
 </script>
 
@@ -85,8 +92,9 @@ function sharePct(row: CacheToolBreakdownRow): number {
 
 .share-text {
   font-size: 11px;
-  color: var(--el-text-color-secondary);
-  width: 44px;
+  /* 11px 下 secondary(#909399) 约 2.9:1, 提到 regular */
+  color: var(--el-text-color-regular);
+  width: 52px;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }

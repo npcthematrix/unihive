@@ -5,6 +5,11 @@
       <div class="card-toolbar">
         <h2 class="card-title">
           响应缓存 <small class="sub">SQLite · logs/cache.db</small>
+          <!-- L1: 状态从 18px 粗体的整格挪到标题行, 与 PipelinePanel 的状态位同构 -->
+          <span class="card-state" :class="statusValueClass">
+            <span class="status-dot" :class="statusDotClass" aria-hidden="true" />
+            {{ statusText }}
+          </span>
         </h2>
         <div class="mgmt-actions">
           <el-button
@@ -19,6 +24,7 @@
             size="small"
             :loading="vacuumLoading"
             :disabled="!hasReclaimablePages || anyBusy"
+            :title="vacuumHint"
             @click="emit('vacuum')"
           >
             整理 (VACUUM)
@@ -59,34 +65,33 @@
         :hint="hitRateHint"
       />
 
-      <MiniStat label="状态">
-        <template #value>
-          <!-- M4: 装饰点 aria-hidden -->
-          <span class="status-dot" :class="statusDotClass" aria-hidden="true" />
-          <span :class="statusValueClass">
-            {{ statusText }}
-          </span>
-        </template>
-      </MiniStat>
-
       <MiniStat label="活跃条目" :value="liveEntriesText" hint="未过期" />
       <MiniStat label="过期条目" :value="expiredText" hint="待清理" />
+      <MiniStat
+        label="最近到期"
+        :value="nearestExpiryText"
+        :hint="nearestExpiryHint"
+      />
       <MiniStat label="总条目" :value="entriesText" :hint="totalEntriesHint" />
       <MiniStat label="数据库" :value="dbSizeText" :hint="`WAL ${walText}`" />
       <MiniStat label="死页" :value="freelistText" hint="VACUUM 可回收" />
     </div>
 
+    <p class="trend-caption">{{ trendCaption }}</p>
     <div class="trend-grid">
       <TrendRow
         label="命中率趋势"
         :points="rateSeries"
         color="var(--el-color-success)"
+        :domain="RATE_DOMAIN"
+        :current="rateCurrent"
         :chart-aria-label="rateAria('响应缓存命中率', rateSeries)"
       />
       <TrendRow
         label="活跃条目"
         :points="entriesSeries"
         color="var(--el-color-primary)"
+        :current="entriesCurrent"
         :chart-aria-label="countAria('活跃条目', entriesSeries)"
       />
     </div>
@@ -104,7 +109,7 @@
       :loading="breakdownLoading"
       :total-entries="cache?.entries ?? null"
     />
-    <p v-if="breakdownNote" class="trunc-note">{{ breakdownNote }}</p>
+    <p v-if="breakdownMetaText" class="trunc-note">{{ breakdownMetaText }}</p>
 
     <p v-if="cache && !cache.enabled" class="off-hint">
       {{ cache.error || '缓存数据库未创建' }}
@@ -116,7 +121,15 @@
 import { computed, toRef } from 'vue'
 import type { CacheStats } from '@/api/status'
 import type { CacheToolBreakdownRow } from '@/api/cache'
-import { numOrDash, rateAria, countAria } from '@/utils/number'
+import {
+  formatCount,
+  formatPercent,
+  definedPoints,
+  rateAria,
+  countAria,
+} from '@/utils/number'
+import { formatCountdown } from '@/utils/market-session'
+import { POLL_INTERVAL_SEC, TREND_WINDOW_SEC } from '@/constants/time'
 import { useHitRate } from '@/composables/useHitRate'
 import HitRateCard from '@/components/HitRateCard.vue'
 import MiniStat from '@/components/MiniStat.vue'
@@ -137,6 +150,10 @@ const props = defineProps<{
   breakdownTotalTools: number
   /** breakdown 首次拉取失败提示 (M4), '' 无错误。 */
   breakdownError: string
+  /** breakdown 最近一次成功刷新时刻 (epoch 秒); 0 = 从未成功。 */
+  breakdownUpdatedAt: number
+  /** 视图的 1s 时钟 (epoch 秒), 供倒计时类文案使用。 */
+  nowSec: number
   cleanupLoading: boolean
   vacuumLoading: boolean
   clearLoading: boolean
@@ -176,10 +193,10 @@ const statusValueClass = computed(() => {
 })
 
 const hitsDisplay = computed(() =>
-  props.foreign ? '—' : (props.cache?.hits ?? '—'),
+  props.foreign ? '—' : formatCount(props.cache?.hits),
 )
 const missesDisplay = computed(() =>
-  props.foreign ? '—' : (props.cache?.misses ?? '—'),
+  props.foreign ? '—' : formatCount(props.cache?.misses),
 )
 
 const hitRateHint = computed(() => {
@@ -187,27 +204,45 @@ const hitRateHint = computed(() => {
   if (!c?.enabled) return c?.error || '缓存数据库未创建'
   if (props.foreign) return '命中统计来自上一网关进程, 不代表当前进程'
   const total = (c.hits ?? 0) + (c.misses ?? 0)
+  // F1: 这是进程启动至今的累计比率 (后端 hits/(hits+misses)), 不是近期窗口;
+  // 不写明口径时, 跑了几天的网关劣化后大数字仍然是老值。
   return total > 0
-    ? `共 ${total} 次请求 · 同 key 并发只计一次`
+    ? `自启动累计 ${formatCount(total)} 次请求 · 同 key 并发只计一次`
     : '网关启动后累计 (尚未请求)'
 })
 
 const liveEntriesText = computed(() =>
-  props.cache?.enabled ? numOrDash(props.cache.live_entries) : '—',
+  props.cache?.enabled ? formatCount(props.cache.live_entries) : '—',
 )
 const expiredText = computed(() =>
-  props.cache?.enabled ? numOrDash(props.cache.expired_entries) : '—',
+  props.cache?.enabled ? formatCount(props.cache.expired_entries) : '—',
 )
 const entriesText = computed(() =>
-  props.cache?.enabled ? numOrDash(props.cache.entries) : '—',
+  props.cache?.enabled ? formatCount(props.cache.entries) : '—',
 )
 // P2: 总条目 = 活跃 + 过期 + 历史冻结行(null_expiry)。冻结行(Round-12 后禁写)
 // 既不计入"活跃"也不计入"过期", 故三数并列时 活跃+过期 < 总条目。补口径说明,
 // 避免用户误以为三者应相加相等。
 const totalEntriesHint = computed(() => {
   const n = props.cache?.null_expiry_entries
-  return n && n > 0 ? `含 ${n} 条历史冻结行` : undefined
+  return n && n > 0 ? `含 ${formatCount(n)} 条历史冻结行` : undefined
 })
+
+// F3: 后端已返回 nearest_expiry (最快到期的活跃条目) 但此前无人展示 —— 它是
+// "清理过期"该什么时候点的直接依据, 比再放一个总量数字有行动性。
+const nearestExpiryText = computed(() => {
+  const c = props.cache
+  if (!c?.enabled || c.nearest_expiry == null) return '—'
+  const left = c.nearest_expiry - props.nowSec
+  if (left <= 0) return '已过期'
+  return formatCountdown(left)
+})
+const nearestExpiryHint = computed(() => {
+  const c = props.cache
+  if (!c?.enabled) return undefined
+  return c.nearest_expiry == null ? '当前无活跃条目' : '最早到期的活跃条目'
+})
+
 const dbSizeText = computed(() =>
   props.cache?.enabled ? `${(props.cache.db_size_mb || 0).toFixed(2)} MB` : '—',
 )
@@ -216,12 +251,38 @@ const walText = computed(() => {
   return bytes >= 1024 ? `${(bytes / 1024).toFixed(0)} KB` : `${bytes} B`
 })
 const freelistText = computed(() =>
-  props.cache?.enabled ? numOrDash(props.cache.freelist_count) : '—',
+  props.cache?.enabled ? formatCount(props.cache.freelist_count) : '—',
 )
 
 const hasReclaimablePages = computed(() =>
   Boolean(props.cache?.enabled) && (props.cache?.freelist_count ?? 0) > 0,
 )
+
+// F4: 禁用态没有解释时用户不知道为何点不动; 与「死页」格的 hint 形成闭环。
+const vacuumHint = computed(() => {
+  if (anyBusy.value) return '有管理操作正在进行'
+  return hasReclaimablePages.value
+    ? '回收死页并压缩数据库文件 (短暂锁库)'
+    : '当前无死页, 无需整理'
+})
+
+// F1: 趋势窗口由常量派生, 不写死「10 分钟」。
+const trendCaption = computed(() => {
+  const minutes = Math.round(TREND_WINDOW_SEC / 60)
+  const window = minutes >= 1 ? `近 ${minutes} 分钟` : `近 ${TREND_WINDOW_SEC} 秒`
+  return `${window} · 每 ${POLL_INTERVAL_SEC}s 采样`
+})
+
+// R3: 行尾当前值 —— 线上只有斜率, 不给数字的话必须靠 aria-label 才能读数。
+const RATE_DOMAIN: [number, number] = [0, 1]
+const rateCurrent = computed(() => {
+  const last = definedPoints(props.rateSeries).at(-1)
+  return last == null ? undefined : formatPercent(last)
+})
+const entriesCurrent = computed(() => {
+  const last = definedPoints(props.entriesSeries).at(-1)
+  return last == null ? undefined : formatCount(last)
+})
 
 const breakdownNote = computed(() => {
   if (props.breakdownLoading || props.breakdownTotalTools === 0) return ''
@@ -231,6 +292,19 @@ const breakdownNote = computed(() => {
   }
   return `共 ${props.breakdownTotalTools} 个工具有缓存条目`
 })
+
+// F5: 明细降频 60s 刷新, 与上方 10s 的统计不同步; 标出明细自己的时间,
+// 读者才不会把占比当成本轮的实时值。
+const breakdownAgeText = computed(() => {
+  const at = props.breakdownUpdatedAt
+  if (!at) return ''
+  const age = Math.max(0, props.nowSec - at)
+  return age < 2 ? '明细刚刚更新' : `明细更新于 ${formatCountdown(age)} 前`
+})
+
+const breakdownMetaText = computed(() =>
+  [breakdownNote.value, breakdownAgeText.value].filter(Boolean).join(' · '),
+)
 
 </script>
 
@@ -260,15 +334,28 @@ const breakdownNote = computed(() => {
 
 /* .stat-grid / .trend-grid / .status-dot 系列 已上提全局 */
 
-/* .on/.off 着色必须用 :slotted: 父 scope 的 .mini-value 在 MiniStat 内部, 跨组件 scope 隔离让普通后代选择器失效 */
-:slotted(.on) { color: var(--el-color-success); }
-:slotted(.off) { color: var(--el-text-color-secondary); }
-:slotted(.unknown) { color: var(--el-text-color-placeholder); }
+/* 趋势窗口说明: 两行趋势共用一条, 避免每行标签都塞时间范围 */
+.trend-caption {
+  margin: 12px 2px 0;
+  font-size: 11px;
+  color: var(--el-text-color-regular);
+}
+
+/* 说明紧跟趋势, 收掉 .trend-grid 的全局上边距 */
+.trend-grid {
+  margin-top: 6px;
+}
+
+/* 状态文字着色: 元素现在直接在本组件模板里 (不再经 MiniStat 的 #value 插槽),
+   故用普通 scoped 规则而非 :slotted。 */
+.card-state.on { color: var(--el-color-success); font-weight: 600; }
+.card-state.off { color: var(--el-text-color-secondary); }
+.card-state.unknown { color: var(--el-text-color-placeholder); }
 
 .trunc-note {
   margin: 8px 2px 0;
   font-size: 11px;
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
 }
 
 .off-hint {

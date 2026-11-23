@@ -2,8 +2,8 @@
   <el-card shadow="never" class="panel-card">
     <template #header>
       <div class="pipeline-toolbar">
-        <h2 class="card-title">并发
-          <small class="sub">容量 · 占用 · 排队 (实时)</small>
+        <h2 class="card-title">阻塞调用组件
+          <small class="sub">容量 · 占用 · 排队 · 等待</small>
         </h2>
         <!-- B1: 排队/等待旧码各给一个色点, 但两点都是 --el-color-warning ——
              图例并排四项里第三、第四项视觉完全相同却标着两个词, 无法区分它声称
@@ -12,8 +12,8 @@
         <span class="pipeline-legend">
           <span class="legend-item"><i class="dot dot-active" />执行中</span>
           <span class="legend-item"><i class="dot" />空闲容量</span>
-          <span class="legend-item"><span class="bar-queue">+N 排队</span></span>
-          <span class="legend-item"><span class="layer-waiters">· N 等待</span></span>
+          <span class="legend-item" title="已进入线程池、尚未开始执行的任务数"><span class="bar-queue">+N 排队</span></span>
+          <span class="legend-item" title="卡在闸门 (或 THSDK 限频锁) 外、还没进入下一层的请求数"><span class="layer-waiters">N 等待</span></span>
         </span>
       </div>
     </template>
@@ -23,10 +23,34 @@
       fuyao (HTTP) 与 omni (SQLite) 为异步 I/O, 不在此列。
     </p>
 
+    <!-- F3: 面板内的采样时刻。页头 refreshLabel 只跟踪 /api/status, 不代表
+         组件指标; 关掉自动刷新后本标签只会在切入时补采一次, 必须说清楚。 -->
+    <p class="pipeline-fresh">
+      {{ sampledAt ? `采样于 ${sampledLabel}` : '尚未取到组件指标' }} · {{ cadenceLabel }}
+    </p>
+
+    <!-- M2: 快采/轮询失败时条形图冻结在最后一次成功值上, 告警原先只在页头。
+         面板内直接说明, 避免把冻结值当实时数据读。 -->
+    <el-alert
+      v-if="loadError"
+      type="warning"
+      title="部分组件指标拉取失败"
+      :description="`${loadError}。下方失败组件保留上一次成功读取的值 (从未成功则为未采样), 不是实时数据。`"
+      show-icon
+      :closable="false"
+      class="pipeline-stale-alert"
+    />
+
     <div class="pipeline-list">
-      <div v-for="p in pipelines" :key="p.component" class="pipeline-block" :class="{ 'is-primary': p.isPrimary }">
+      <div v-for="p in pipelines" :key="p.component" class="pipeline-block" :class="{ 'is-primary': p.isPrimary, 'is-disabled': p.disabled }">
         <div class="pipeline-head">
           <span class="pipeline-name">{{ p.component }}</span>
+          <!-- F5: 池空闲 ≠ 组件可用。上游状态独立于并发指标展示, 避免把
+               离线/降级读成「空闲」。 -->
+          <span v-if="p.state" class="pipeline-state">
+            <i class="status-dot" :class="`status-${p.state}`" aria-hidden="true" />
+            {{ STATUS_TEXT[p.state] ?? '未知' }}
+          </span>
           <span class="pipeline-summary">{{ p.summary }}</span>
         </div>
         <div class="layer-list">
@@ -36,28 +60,32 @@
               <div class="bar-track">
                 <div
                   class="bar-active"
+                  :class="{ 'is-hot': isHot(layer) }"
                   :style="{ width: `${layer.activePct}%` }"
                 />
               </div>
-              <span v-if="layer.queued > 0" class="bar-queue">
-                +{{ layer.queued }} 排队
+              <!-- L1: 排队 chip 始终占位 (无排队/该层不上报排队时 visibility:hidden),
+                   否则 0→N 出现/消失会把轨道挤窄, 2.5s 刷新时条长反复跳动。 -->
+              <span class="bar-queue" :class="{ 'is-empty': !layer.queued }">
+                +{{ layer.queued ?? 0 }} 排队
               </span>
             </div>
-            <span class="layer-num" :class="{ busy: layer.active > 0 || layer.queued > 0 }">
+            <span class="layer-num" :class="{ busy: layer.active > 0 || (layer.queued ?? 0) > 0 }">
               {{ layer.active }}/{{ layer.capacity }}
-              <span v-if="layer.waiters > 0" class="layer-waiters">
-                · {{ layer.waiters }} 等待
-              </span>
+              <span v-if="layer.waiters > 0" class="layer-waiters">{{ layer.waiters }} 等待</span>
             </span>
             <!-- B2: 累计/峰原来挤在 a/c 那个 max-content 格里, 把中间的进度条
                  压短 —— 只有 MooTDX2 上报累计计数, 于是同一页两个组件的条长不一致。
                  改成独立一行后条宽只受容器决定。 -->
-            <span v-if="layer.total != null || layer.peak != null" class="layer-cumul">
-              累计 {{ layer.total ?? '—' }} · 峰 {{ layer.peak ?? '—' }}
+            <span v-if="layer.total != null || layer.peak != null || layer.waitersTotal != null" class="layer-cumul">
+              累计 {{ formatCount(layer.total) }} · 峰 {{ formatCount(layer.peak) }}
+              <template v-if="layer.waitersTotal != null">
+                · 等待 {{ formatCount(layer.waitersTotal) }} 次
+              </template>
             </span>
           </div>
         </div>
-        <p v-if="p.note" class="pipeline-note">{{ p.note }}</p>
+        <p v-if="p.note" class="pipeline-note" :class="{ 'is-warn': p.noteTone === 'warn' }">{{ p.note }}</p>
       </div>
     </div>
   </el-card>
@@ -65,213 +93,71 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import type {
-  UpstreamMetrics,
-  ThsdkMetrics,
-  ExecutorSnapshot,
-} from '@/api/upstream-metrics'
+import type { UpstreamMetrics, ThsdkMetrics } from '@/api/upstream-metrics'
+import type { UpstreamStatus, UpstreamStatusValue } from '@/api/status'
+import { FAST_POLL_INTERVAL_MS } from '@/constants/time'
+import { formatHMS } from '@/utils/time'
+import { buildPipelines, type Layer, type UpstreamKey } from './pipelineLayers'
+import { STATUS_TEXT } from './upstreamTable'
 
-/** 并发面板: 每个组件按 线程池/闸门 层展示容量、占用、排队。 */
+/**
+ * 并发面板: 每个组件按 线程池/闸门 层展示容量、占用、排队。
+ * 层构造与 summary/note 规则在 pipelineLayers.ts (纯函数, 有单测)。
+ */
 const props = defineProps<{
   mootdx: UpstreamMetrics | null
   tdxQuant: UpstreamMetrics | null
   thsdk: ThsdkMetrics | null
+  /** /api/status 的 upstreams 快照: 用来区分「已停用」与「拉取失败」。 */
+  upstreams?: Record<string, UpstreamStatus>
+  /** 最近一次组件指标采样时刻 (sec); 0 = 从未采样。 */
+  sampledAt?: number
+  /** 页头「自动刷新」开关: 关闭时本标签只在切入时补采一次。 */
+  autoRefresh?: boolean
+  /** 三个组件指标源的失败汇总; 空串 = 全部正常。 */
+  loadError?: string
 }>()
 
-interface Layer {
-  label: string
-  capacity: number
-  active: number
-  queued: number
-  waiters: number
-  /** null = 后端未提供该层累计数据 (区别于 0 = 确实无累计)。 */
-  total: number | null
-  peak: number | null
-  activePct: number
+/** /api/status 的上游状态; null = 状态尚未加载, 不显示徽标 (不臆造「未知」)。 */
+function upstreamState(key: UpstreamKey): UpstreamStatusValue | null {
+  const u = props.upstreams?.[key]
+  if (!u) return null
+  return u.enabled ? u.status : 'disabled'
 }
 
-/** 容量上限下, 已用/上限 的百分比 (1 位小数, 上限 100)。容量非正视为 0 */
-function activePctOf(active: number, capacity: number): number {
-  if (capacity <= 0) return 0
-  return Math.min(100, Number(((active / capacity) * 100).toFixed(1)))
+const pipelines = computed(() =>
+  buildPipelines({
+    mootdx: props.mootdx,
+    tdxQuant: props.tdxQuant,
+    thsdk: props.thsdk,
+    mootdxEnabled: props.upstreams?.mootdx2?.enabled,
+    tdxQuantEnabled: props.upstreams?.tdx_quant?.enabled,
+    thsdkEnabled: props.upstreams?.thsdk?.enabled,
+  }).map((p) => ({
+    ...p,
+    state: p.disabled ? null : upstreamState(p.upstreamKey),
+  })),
+)
+
+/** L2: 接近满载或已有排队 → 条转告警色, 让饱和度一眼可见。 */
+function isHot(layer: Layer): boolean {
+  return layer.activePct >= 90 || (layer.queued ?? 0) > 0
 }
 
-/**
- * L8: 「没数据」原来三张卡各写一套 —— MooTDX2/TDX 量化报 summary=未采样 +
- * note=指标未加载, THSDK 却把「指标未加载」写在 summary 里且没有 note, 同一个
- * 状态在不同卡片上既换了位置又换了词。统一成两档, 并给出可行动的 note:
- * props 为 null = 还没轮到这次采样; props 有值但一层都没有 = 后端没上报池快照。
- */
-function emptySummary(hasProps: boolean): { summary: string; note: string } {
-  return hasProps
-    ? { summary: '指标未加载', note: '后端未上报线程池/闸门快照' }
-    : { summary: '未采样', note: '本轮尚未取到该组件的指标' }
+/** L7: 累计值加千分位; null 显示占位。 */
+function formatCount(n: number | null): string {
+  return n == null ? '—' : n.toLocaleString('zh-CN')
 }
 
-function poolLayer(label: string, pool?: ExecutorSnapshot | null): Layer | null {
-  if (!pool) return null
-  // 容量是上限; 已创建 worker 可能 < 容量, 进度仍按容量算口径统一。
-  return {
-    label,
-    capacity: pool.capacity,
-    active: pool.active,
-    queued: pool.queued,
-    waiters: 0,
-    total: pool.total ?? null,
-    peak: pool.peak ?? null,
-    activePct: activePctOf(pool.active, pool.capacity),
-  }
-}
+const sampledLabel = computed(() =>
+  props.sampledAt ? formatHMS(props.sampledAt * 1000) : '',
+)
 
-const pipelines = computed(() => {
-  const result: {
-    component: string
-    isPrimary?: boolean
-    layers: Layer[]
-    summary: string
-    note?: string
-  }[] = []
-
-  // ---- MooTDX2 ----
-  const mootdxLayers: Layer[] = []
-  const tpool = poolLayer('阻塞线程池', props.mootdx?.thread_pool)
-  if (tpool) mootdxLayers.push(tpool)
-  const gate = props.mootdx?.reader_gate
-  if (gate) {
-    mootdxLayers.push({
-      label: 'Reader 闸门',
-      capacity: gate.capacity,
-      active: gate.acquired,
-      queued: 0,
-      waiters: gate.waiters,
-      total: gate.total ?? null,
-      peak: gate.peak ?? null,
-      activePct: activePctOf(gate.acquired, gate.capacity),
-    })
-  }
-  const mActive = mootdxLayers.reduce((sum, l) => sum + l.active, 0)
-  const mQueued = mootdxLayers.reduce((sum, l) => sum + l.queued, 0)
-  const mWaiters = mootdxLayers.reduce((sum, l) => sum + l.waiters, 0)
-  const mBusy = mActive + mQueued + mWaiters
-  const mParts = [`${mActive} 执行`, `${mQueued} 排队`]
-  if (mWaiters > 0) mParts.push(`${mWaiters} 等待`)
-  const mEmpty = mootdxLayers.length ? null : emptySummary(props.mootdx != null)
-  result.push({
-    component: 'MooTDX2',
-    isPrimary: true,
-    layers: mootdxLayers,
-    // M2: props 未加载/无 layers 是「未采样」, 不是「空闲」(监控页方向性误导)。
-    summary: mEmpty ? mEmpty.summary : (mBusy > 0 ? mParts.join(' · ') : '空闲'),
-    note: mEmpty?.note,
-  })
-
-  // ---- TDX 量化终端 ----
-  // 策略进程 = 官方 1.3.0 多实例; DLL 闸门 = call_limit; 阻塞线程池是父进程
-  // 等 Pipe/DLL 的线程, 不是 TdxW 并发路数。
-  const tdq = props.tdxQuant
-  const tdqLayers: Layer[] = []
-  const nInst = Number(tdq?.strategy_instances ?? 0)
-  const poolSnap = tdq?.strategy_pool
-  if (nInst > 0 || poolSnap) {
-    const cap = Number(poolSnap?.size ?? nInst)
-    const active = poolSnap
-      ? (poolSnap.instances || []).filter((row) => row.busy).length
-      : Number(tdq?.call_inflight ?? 0)
-    // 条上的占用是 busy; 容量本身就是实例数, 空闲时 0/2 也说明开了两路。
-    // total/peak = null: 后端策略实例池不提供累计/峰值统计。
-    tdqLayers.push({
-      label: nInst > 1 ? '策略进程' : '策略实例',
-      capacity: cap,
-      active,
-      queued: 0,
-      waiters: 0,
-      total: null,
-      peak: null,
-      activePct: activePctOf(active, cap),
-    })
-  }
-  const callLimit = Number(tdq?.call_limit ?? 0)
-  if (callLimit > 0) {
-    const inflight = Number(tdq?.call_inflight ?? 0)
-    tdqLayers.push({
-      label: 'DLL 闸门',
-      capacity: callLimit,
-      active: inflight,
-      queued: 0,
-      waiters: 0,
-      // total/peak = null: 后端 DLL 闸门不提供累计/峰值统计。
-      total: null,
-      peak: null,
-      activePct: activePctOf(inflight, callLimit),
-    })
-  }
-  const tdqPool = poolLayer('阻塞线程池', tdq?.thread_pool)
-  if (tdqPool) tdqLayers.push(tdqPool)
-  const tdqActive = tdqLayers.reduce((s, l) => s + l.active, 0)
-  const tdqQueued = tdqLayers.reduce((s, l) => s + l.queued, 0)
-  const tdqWaiters = tdqLayers.reduce((s, l) => s + l.waiters, 0)
-  const tdqBusy = tdqActive + tdqQueued + tdqWaiters
-  const tdqEmpty = tdqLayers.length ? null : emptySummary(props.tdxQuant != null)
-  let tdqNote = tdqEmpty?.note
-  if (!tdqEmpty) {
-    if (nInst > 1) {
-      tdqNote = '多策略实例: 阻塞线程池只等子进程; 真正 DLL 在各策略进程里。'
-    } else if (nInst === 1) {
-      tdqNote = '当前是进程内单实例; 配置 strategy_instances>1 并重启后才会拉子进程。'
-    }
-  }
-  result.push({
-    component: 'TDX 量化终端',
-    layers: tdqLayers,
-    // 统一 summary 格式: a 执行 · b 排队 · c 等待 / 空闲 / 未采样
-    summary: tdqEmpty
-      ? tdqEmpty.summary
-      : (tdqBusy > 0
-          ? `${tdqActive} 执行 · ${tdqQueued} 排队${tdqWaiters > 0 ? ` · ${tdqWaiters} 等待` : ''}`
-          : '空闲'),
-    note: tdqNote,
-  })
-
-  // ---- THSDK ----
-  // 状态优先: 即使 worker_pool 缺失, 熔断/限频状态仍应展示, 不整卡"未采样"。
-  const t = props.thsdk
-  const thsdkPool = poolLayer('单 worker 池', t?.worker_pool)
-  const tLayers: Layer[] = thsdkPool ? [thsdkPool] : []
-  const tActive = thsdkPool?.active ?? 0
-  const tQueued = thsdkPool?.queued ?? 0
-  // L7: ExecutorSnapshot 没有 waiters 字段, poolLayer 也把它硬编码成 0 ——
-  // 原先的 `· N 等待` 分支永远不可达, 删掉以免读者以为 THSDK 会上报等待数。
-  const tBusy = tActive + tQueued
-
-  let summary: string
-  let note: string | undefined
-  if (t?.circuit_breaker === 'open') {
-    summary = '熔断中'
-    note = `${t.cb_cooldown_remaining_sec ?? 0}s 后自动探活`
-  } else if (t?.circuit_breaker === 'half_open') {
-    summary = '半开探活'
-    note = '探针执行中'
-  } else if (t?.throttle_remaining_sec && t.throttle_remaining_sec > 0) {
-    summary = '限频冷却'
-    note = `剩 ${t.throttle_remaining_sec}s`
-  } else {
-    const tEmpty = tLayers.length ? null : emptySummary(t != null)
-    if (tEmpty) {
-      summary = tEmpty.summary
-      note = tEmpty.note
-    } else {
-      summary = tBusy > 0 ? `${tActive} 执行 · ${tQueued} 排队` : '空闲'
-    }
-  }
-  result.push({
-    component: 'THSDK',
-    layers: tLayers,
-    summary,
-    note,
-  })
-
-  return result
-})
+const cadenceLabel = computed(() =>
+  props.autoRefresh === false
+    ? '自动刷新已关闭, 数据不会自行更新'
+    : `每 ${FAST_POLL_INTERVAL_MS / 1000} 秒快采`,
+)
 </script>
 
 <style scoped>
@@ -280,7 +166,9 @@ const pipelines = computed(() => {
 
 .pipeline-legend {
   display: inline-flex;
+  flex-wrap: wrap; /* L6: 极窄屏 4 项图例不再横向溢出 */
   gap: 14px;
+  row-gap: 4px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
 }
@@ -305,17 +193,37 @@ const pipelines = computed(() => {
   border-color: var(--el-color-primary);
 }
 
+.pipeline-stale-alert {
+  margin-bottom: 12px;
+}
+
 .pipeline-list {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
+/* L1: 组件块之间加分隔线, 三块不再糊成一片 */
+.pipeline-block + .pipeline-block {
+  padding-top: 14px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
 .pipeline-scope-hint {
-  margin: 0 2px 2px;
+  margin: 0 2px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
   line-height: 1.6;
+}
+
+/* 采样时刻 + 采样节奏: 与 scope 提示同一层级, 但单独一行 (时间会变,
+   塞进标题会造成 2.5s 一次的行内抖动)。tabular-nums 让秒数不跳宽。 */
+.pipeline-fresh {
+  margin: 4px 2px 12px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
 }
 
 .pipeline-head {
@@ -339,6 +247,21 @@ const pipelines = computed(() => {
   color: var(--el-text-color-primary);
 }
 
+/* 停用上游: 名字降级为次要色, 与「已停用」摘要同层级 */
+.pipeline-block.is-disabled .pipeline-name {
+  color: var(--el-text-color-secondary);
+}
+
+/* F5: 上游状态 (在线/降级/离线/未知) —— 与并发指标分开读, 避免「空闲」被当成健康。
+   状态点复用全局 .status-dot 6 态词汇 (styles/main.css)。 */
+.pipeline-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
 .pipeline-summary {
   font-size: 12px;
   color: var(--el-text-color-secondary);
@@ -354,7 +277,8 @@ const pipelines = computed(() => {
    累计计数的组件 (MooTDX2) 会把条压短, 同页两个组件条长不一致。 */
 .layer-row {
   display: grid;
-  grid-template-columns: 108px minmax(0, 1fr) minmax(110px, max-content);
+  /* L2: 数字列定宽 —— 每行是独立 grid, max-content 会让带「N 等待」的行条更短 */
+  grid-template-columns: 108px minmax(0, 1fr) 128px;
   grid-template-areas:
     'label bar num'
     '.     cumul cumul';
@@ -392,10 +316,38 @@ const pipelines = computed(() => {
   transition: width 0.3s ease;
 }
 
+/* L2: 接近满载或有排队 → 条转告警色, 饱和度不再只能靠长度分辨 */
+.bar-active.is-hot {
+  background: var(--el-color-warning);
+}
+
 .bar-queue {
+  /* L1: 固定槽位 —— 排队 chip 出现/消失不能改变轨道宽度, 否则每次快采
+     (2.5s) 都可能让同一层的条长跳一下。 */
+  flex: none;
+  box-sizing: border-box;
+  min-width: 64px;
+  padding: 0 6px;
+  border-radius: 999px;
+  /* L4: 琥珀底 + 深棕字。白字压琥珀仅 ~2.2:1, 与 cfg-subtab-count.is-attention
+     同款处理; 两套主题下这组前景/背景的对比度都稳定。 */
+  background: var(--el-color-warning);
+  color: #3a2a00;
   font-size: 11px;
-  color: var(--el-color-warning);
+  font-weight: 600;
+  line-height: 1.6;
+  text-align: center;
   white-space: nowrap;
+}
+
+/* 图例里的 "+N 排队" 只是样式示例, 不需要行内那个固定槽位 */
+.pipeline-legend .bar-queue {
+  min-width: 0;
+}
+
+/* 无排队时保留宽度但不显示 (visibility 同时移出无障碍树, 不会读出 +0) */
+.bar-queue.is-empty {
+  visibility: hidden;
 }
 
 .layer-num {
@@ -411,31 +363,53 @@ const pipelines = computed(() => {
   font-weight: 600;
 }
 
+/* L4: 等待数同样用胶囊 (琥珀底 + 深棕字), 不再靠低对比度的琥珀文字 */
 .layer-waiters {
-  color: var(--el-color-warning);
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--el-color-warning);
+  color: #3a2a00;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.6;
+  white-space: nowrap;
 }
 
 .layer-cumul {
   grid-area: cumul;
   text-align: right;
-  /* 11px = 本仓可读下限 (原 10px 过小) */
-  font-size: 11px;
+  /* M5/L4: secondary (~2.9:1) 仍不足, 正文级信息提到 regular */
+  font-size: 12px;
   font-weight: 400;
-  color: var(--el-text-color-placeholder);
+  color: var(--el-text-color-regular);
 }
 
+/* M4: 默认中性灰 (说明性文字); 只有真异常 (is-warn) 才用告警色 */
 .pipeline-note {
   margin: 8px 2px 0;
-  font-size: 11px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.pipeline-note.is-warn {
   color: var(--el-color-warning);
 }
 
+/* L4: 窄屏只把进度条与累计换行, 标签和数字仍同一行 (每层 3 行 → 3 行内紧凑) */
 @media (max-width: 700px) {
   .layer-row {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'label num'
+      'bar   bar'
+      'cumul cumul';
+    row-gap: 4px;
+  }
+
+  .layer-cumul {
+    text-align: left;
   }
 }
 </style>

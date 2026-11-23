@@ -203,7 +203,11 @@ def test_breakdown_groups_by_tool_prefix(tmp_path, monkeypatch):
     by_tool = {r["tool"]: r for r in rows}
     assert by_tool["tool_a"]["entries"] == 2
     assert by_tool["tool_a"]["live"] == 1
+    # 过期列: 同一口径 (expires_at 已过), 供前端「过期」列与排序使用
+    assert by_tool["tool_a"]["expired"] == 1
     assert by_tool["tool_b"]["entries"] == 1
+    assert by_tool["tool_b"]["live"] == 1
+    assert by_tool["tool_b"]["expired"] == 0
     assert rows[0]["tool"] == "tool_a"  # 降序
 
 

@@ -8,11 +8,21 @@ export function formatPercent(rate: number, digits = 1): string {
 }
 
 /**
- * 数字 → 字符串; null / undefined 一律展示为占位 "—",
- * 避免"0"和"未知"歧义. 监控/缓存卡共用 (H5 抽取)。
+ * 计数 → 字符串; null / undefined 一律展示为占位 "—",
+ * 避免"0"和"未知"歧义。千分位让六位以上的条目数/请求数可读
+ * (小整数不受影响, 仍是原样输出)。
  */
-export function numOrDash(value: number | null | undefined): string {
-  return value == null ? '—' : String(value)
+export function formatCount(value: number | null | undefined): string {
+  return value == null ? '—' : value.toLocaleString('zh-CN')
+}
+
+/**
+ * 占比文本。四舍五入到 0.0% 但确实有条目时显示 "<0.1%",
+ * 否则五万条目的库里 1 条工具会被读成"零"。
+ */
+export function formatSharePct(pct: number): string {
+  if (pct > 0 && pct < 0.05) return '<0.1%'
+  return `${pct.toFixed(1)}%`
 }
 
 /** 紧凑时长: >=1h 用 h, >=1min 用 min, 否则 s。L1 缓存块/监控页共用。 */

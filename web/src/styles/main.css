@@ -781,6 +781,20 @@ details[open] .cfg-section-toggle {
   margin-left: 6px;
 }
 
+/* 标题内联状态 (缓存两卡): 启用/停用原本占一个 18px 粗体的 MiniStat 格子,
+   信息量与视觉权重倒挂; 收进标题行后腾出的格子留给真正需要对比的指标。
+   与 PipelinePanel 的 .pipeline-state 同构 (12px + 全局 .status-dot 6 态)。 */
+.card-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 10px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--el-text-color-secondary);
+  vertical-align: baseline;
+}
+
 /* 状态语义点 — 6 态词汇, 覆盖后端 UpstreamStatusValue 全集。
    实心绿=在线 / 琥珀=降级 / 红=离线 / 蓝=就绪(已启用但不探活) /
    实心灰=停用 / 空心虚框=未知(未决, 区别于停用的实心灰)。
