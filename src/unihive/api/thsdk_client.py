@@ -302,7 +302,15 @@ def json_safe(obj: Any) -> Any:
 
 
 class _Throttle:
-    """串行化所有 thsdk 调用并保证最小调用间隔（规避 50ms 服务端限频）。"""
+    """串行化所有 thsdk 调用并保证最小调用间隔（规避 50ms 服务端限频）。
+
+    计数口径 (供 /api/upstreams/thsdk/metrics):
+    - waiters: 在 asyncio 锁外等待的调用数 —— 单 worker 池的 executor 队列几乎
+      恒为 0 (串行化发生在锁上), 监控要看的积压只能从这里拿;
+    - current: 持锁且尚未结束的调用数 (含 throttle 休眠段);
+    - total:   真正提交给 executor 的累计调用数;
+    - peak:    current 的历史峰值 (单 worker 下恒为 1)。
+    """
 
     def __init__(
         self,
@@ -314,26 +322,35 @@ class _Throttle:
         self._last = 0.0
         self._executor_factory = executor_factory
         # 并发累计 (调用突发短于轮询间隔, 靠 total/peak 留存)
-        self.counters = {"total": 0, "current": 0, "peak": 0}
+        self.counters = {"total": 0, "current": 0, "peak": 0, "waiters": 0}
 
     async def run(
         self, loop: asyncio.AbstractEventLoop, fn: Callable[[], Any], timeout: float
     ) -> Any:
-        async with self._lock:
-            wait = self._interval - (time.monotonic() - self._last)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            counters = self.counters
-            counters["total"] += 1
+        counters = self.counters
+        # 排队数只在等锁期间计数; 拿到锁后立即转入 current。
+        # 取消 (超时) 发生在等锁阶段时 finally 仍会归零。
+        counters["waiters"] += 1
+        try:
+            await self._lock.acquire()
+        finally:
+            counters["waiters"] -= 1
+        try:
             counters["current"] += 1
             counters["peak"] = max(counters["peak"], counters["current"])
             try:
+                wait = self._interval - (time.monotonic() - self._last)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                counters["total"] += 1
                 return await asyncio.wait_for(
                     loop.run_in_executor(self._executor_factory(), fn), timeout=timeout
                 )
             finally:
                 counters["current"] -= 1
                 self._last = time.monotonic()
+        finally:
+            self._lock.release()
 
 
 class ThsdkClient:
@@ -776,6 +793,8 @@ class ThsdkClient:
             "throttle_remaining_sec": round(throttle_remaining, 2),
             "worker_pool": {
                 **thsdk_executor_snapshot(),
+                # 真实积压在限频锁外 (executor 队列因串行化恒空), 见 _Throttle。
+                "waiters": throttle.counters["waiters"],
                 "total": throttle.counters["total"],
                 "peak": throttle.counters["peak"],
             },

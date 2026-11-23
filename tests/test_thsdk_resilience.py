@@ -666,6 +666,24 @@ async def test_throttle_serializes_concurrent_calls():
     ]
 
 
+async def test_throttle_counts_waiters_and_current():
+    """F1: 积压在锁上而不是 executor 队列 —— waiters 必须在等锁期间可见。"""
+    throttle = _Throttle(0.0, get_thsdk_executor)
+    loop = asyncio.get_running_loop()
+
+    first = asyncio.create_task(throttle.run(loop, lambda: time.sleep(0.2), timeout=5))
+    await asyncio.sleep(0.05)  # 第一个拿到锁, 进入执行
+    second = asyncio.create_task(throttle.run(loop, lambda: None, timeout=5))
+    await asyncio.sleep(0.05)  # 第二个排在锁上
+
+    assert throttle.counters["waiters"] == 1
+    assert throttle.counters["current"] == 1
+
+    await asyncio.gather(first, second)
+    assert throttle.counters["waiters"] == 0
+    assert throttle.counters["current"] == 0
+
+
 # ========== 死工具修复回归：原生必填字段由网关补齐 ==========
 
 def test_typeerror_keyerror_classified_invalid_param():
