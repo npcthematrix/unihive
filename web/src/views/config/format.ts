@@ -69,11 +69,12 @@ export function paramsSearchKey(params: Array<string | { name?: string }> | unde
   return params.map((p) => (typeof p === 'string' ? p : p.name || '')).join(' ')
 }
 
-/** 7 个 subtab 的 key 常量 */
+/** 8 个 subtab 的 key 常量 */
 export const TAB_KEYS = [
   'upstreams',
   'mapping',
   'tools',
+  'cfquant',
   'cache',
   'proxy',
   'database',
@@ -86,6 +87,7 @@ export const TAB_TITLES: Record<TabKey, string> = {
   upstreams: '上游',
   mapping: '工具映射',
   tools: '工具规格',
+  cfquant: 'CFQuant 工具',
   cache: '缓存',
   proxy: '代理设置',
   database: '配置库',

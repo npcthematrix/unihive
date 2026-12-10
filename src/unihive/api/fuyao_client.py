@@ -285,8 +285,7 @@ class FuyaoClient:
         """获取工具列表 (含全量分页)。
 
         委托给 fetch_all_raw_tools —— 旧实现只读 tools/list 的 result.tools,
-        丢弃 nextCursor。仓库内已无调用方 (控制台 MCP 浏览器走
-        list_tools_raw), 保留此方法只为对外契约。
+        丢弃 nextCursor。
 
         契约保持不变: ok=False 时记 error 并返回 []; ok=True (含截断) 返回
         已拿到的 tools。
@@ -298,7 +297,7 @@ class FuyaoClient:
         return result.tools
 
     async def list_tools_raw(self, **kwargs) -> RawToolsResult:
-        """原始 tools/list (含全量分页) —— 供控制台 MCP 浏览器使用。
+        """原始 tools/list (含全量分页) —— list_tools() 的数据来源。
 
         与 list_tools() 的区别: 这里不吞异常、不丢 nextCursor、保留字节数与
         截断标记。方法的有无同时充当 "该上游是不是 MCP server" 的判据。

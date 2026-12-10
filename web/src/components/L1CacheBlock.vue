@@ -1,5 +1,5 @@
 <template>
-  <div class="l1-block" :class="{ disabled: !stats?.enabled }">
+  <div class="l1-block" :class="{ disabled: stats?.enabled === false, unknown: stats == null }">
     <div class="l1-head">
       <span class="l1-title">{{ title }}</span>
       <span class="l1-sub">{{ sub }}</span>
@@ -20,14 +20,16 @@
         </div>
       </div>
     </template>
-    <p v-else class="l1-off">未启用</p>
+    <!-- H3: stats 为 null = 指标未加载/加载失败 → 「未知」; 只有 enabled===false 才是「未启用」
+         (与 Mootdx2L1Card 的 M2 口径一致, 否则加载失败会被说成缓存没开)。 -->
+    <p v-else class="l1-off">{{ stats == null ? '未知 (指标未加载)' : '未启用' }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { L1CacheStats } from '@/api/upstream-metrics'
-import { formatPercent, formatTtl } from '@/utils/number'
+import { formatCount, formatPercent, formatTtl } from '@/utils/number'
 
 /** mootdx2 单个 L1 内存缓存的紧凑展示块 (板块扫描 / 异动扫描等)。 */
 const props = defineProps<{
@@ -41,10 +43,11 @@ const hitRateText = computed(() => {
   return rate == null ? '—' : formatPercent(rate)
 })
 
+// 与同卡其它数字一致走千分位 (旧码直接拼原始数字, 1024/2048 之外的大数不易读)。
 const sizeText = computed(() => {
   const s = props.stats
   if (s?.size == null) return '—'
-  return `${s.size}/${s.maxsize ?? '—'}`
+  return `${formatCount(s.size)}/${s.maxsize != null ? formatCount(s.maxsize) : '—'}`
 })
 
 const ttlText = computed(() => {
@@ -65,10 +68,16 @@ const ttlText = computed(() => {
   background: var(--el-fill-color-light);
 }
 
+/* 未知态用虚线边框与「停用」区分 (不靠颜色) */
+.l1-block.unknown {
+  border-style: dashed;
+}
+
 .l1-head {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 2px 8px;
   margin-bottom: 8px;
 }
 
@@ -83,9 +92,11 @@ const ttlText = computed(() => {
   color: var(--el-text-color-regular);
 }
 
+/* 窄屏允许换行, 三项并排会溢出卡片 */
 .l1-items {
   display: flex;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 6px 18px;
 }
 
 .l1-item {

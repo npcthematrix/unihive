@@ -77,19 +77,36 @@ withDefaults(
   font-variant-numeric: tabular-nums;
 }
 
-/* H1: tier 文字徽标 — 颜色与 rate 类同色, 兼顾视觉一致与非颜色 fallback */
+/* H1: tier 文字徽标 — 非颜色 fallback。
+   文字一律正文色 (success/warning 字在白底仅约 2.3:1, 不达 AA),
+   判断由色点 + 边框色表达, 色盲/灰度下文字仍可读。 */
 .hitrate-tier {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  border: 1px solid currentColor;
+  border: 1px solid var(--el-border-color);
+  color: var(--el-text-color-primary);
   line-height: 1.4;
 }
 
-.hitrate-tier.tier-good { color: var(--el-color-success); }
-.hitrate-tier.tier-mid  { color: var(--el-color-warning); }
-.hitrate-tier.tier-low  { color: var(--el-color-danger); }
+.hitrate-tier::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-text-color-placeholder);
+}
+
+.hitrate-tier.tier-good { border-color: var(--el-color-success); }
+.hitrate-tier.tier-good::before { background: var(--el-color-success); }
+.hitrate-tier.tier-mid { border-color: var(--el-color-warning); }
+.hitrate-tier.tier-mid::before { background: var(--el-color-warning); }
+.hitrate-tier.tier-low { border-color: var(--el-color-danger); }
+.hitrate-tier.tier-low::before { background: var(--el-color-danger); }
 
 .hitrate-bar-empty {
   height: 10px;
@@ -105,13 +122,14 @@ withDefaults(
   color: var(--el-text-color-regular);
 }
 
+/* 12px 下 secondary(#909399) 对比度不足, 提到 regular; 层级由字重/字号区分 */
 .hitrate-meta .hint {
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
 }
 
 .mini-label {
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
 }
 
 @media (max-width: 560px) {

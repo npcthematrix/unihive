@@ -1,15 +1,29 @@
 <template>
   <div class="sync-panel">
+    <!-- 加载失败时把原因带到本 tab: 缺库提示原先只出现在「数据统计」,
+         用户切到同步管理只看到「暂无同步记录」, 无从判断该不该点同步。 -->
+    <el-alert
+      v-if="loadError"
+      type="warning"
+      :closable="false"
+      show-icon
+      :title="`同步状态加载失败: ${loadError}`"
+    >
+      <template #default>
+        <el-button size="small" @click="$emit('reload')">重试</el-button>
+      </template>
+    </el-alert>
+
     <!-- 上次同步概览 -->
     <section class="last-sync-section">
       <h3 class="panel-section-title">上次同步</h3>
       <el-skeleton v-if="loading && !lastLog" :rows="2" animated />
       <el-empty
-        v-else-if="!lastLog"
+        v-else-if="!lastLog && !loadError"
         description="暂无同步记录 — 下方点击&quot;立即同步&quot;开始"
         :image-size="60"
       />
-      <div v-else class="last-sync-card" :class="lastSyncStatusClass">
+      <div v-else-if="lastLog" class="last-sync-card" :class="lastSyncStatusClass">
         <div class="last-sync-main">
           <span class="last-sync-source">{{ displaySource(lastLog.source) }}</span>
           <span class="last-sync-type">{{ displayBoardType(lastLog.board_type) }}</span>
@@ -81,7 +95,10 @@
           @click="onCancel"
         >中止</el-button>
       </div>
-      <div v-if="hint" class="sync-hint">{{ hint }}</div>
+      <div v-if="hint || scopeHint" class="sync-hint">
+        <div v-if="hint">{{ hint }}</div>
+        <div v-if="scopeHint">{{ scopeHint }}</div>
+      </div>
     </section>
 
     <!-- 最近 N 次同步历史 -->
@@ -113,6 +130,7 @@ import {
   isRecentRunning,
   resolveSyncPhase,
   shouldPoll,
+  sourceScopeHint,
   syncHint,
 } from './syncState'
 import SyncLogList from './SyncLogList.vue'
@@ -120,11 +138,17 @@ import SyncLogList from './SyncLogList.vue'
 interface Props {
   recentLogs: OmniSyncLog[]
   loading: boolean
+  /** 父组件的 stats 加载错误; 非空时在面板顶部提示 (含缺库/未初始化)。 */
+  loadError: string
 }
 
 const props = defineProps<Props>()
 const emit = defineEmits<{
   (e: 'synced'): void
+  /** 轮询判定同步结束 (接管/中止等待): 父组件据此补刷查询页。 */
+  (e: 'finished'): void
+  /** 顶部错误条幅的「重试」: 重新拉取 stats + 日志。 */
+  (e: 'reload'): void
   /** 携带 stats payload, 父组件直接消费, 避免轮询期间重复 GET /api/omni。 */
   (e: 'poll', payload: OmniStatsResponse): void
 }>()
@@ -160,6 +184,8 @@ const phase = computed(() =>
 )
 const canCancel = computed(() => canCancelSync(phase.value))
 const hint = computed(() => syncHint(phase.value, SYNC_TIMEOUT_MIN, POLL_INTERVAL_S))
+/** 「全部 + 风格/地域」时只有 TDX 会同步, 提前说明范围 (后端按源裁剪)。 */
+const scopeHint = computed(() => sourceScopeHint(source.value, boardType.value))
 
 // ===== 状态对齐轮询 =====
 // 两种用途：(1) 用户点"中止"只是断 HTTP，后端持锁继续跑，靠轮询收敛 UI；
@@ -195,6 +221,8 @@ function finishExternal(ok: boolean, message: string) {
   canceled.value = false
   if (ok) ElMessage.success(`同步成功: ${message}`)
   else ElMessage.error(`同步失败: ${(message || '').substring(0, 200)}`)
+  // 同步已落库, 查询页的列表/total 可能已过期 (stats 由 poll 事件落盘)。
+  emit('finished')
 }
 
 function startPolling() {

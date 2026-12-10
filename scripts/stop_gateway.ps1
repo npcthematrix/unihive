@@ -4,7 +4,7 @@
 # Strategy:
 #   1) Write logs/.stop_watchdog sentinel → watchdog loop top check sees it
 #      and exits without relaunching.
-#   2) Kill the whole process tree (taskkill /T /F) for the pid in
+#   2) Stop the gateway process tree while preserving strategy_runner branches for the pid in
 #      logs/gateway.pid; if that pid is missing/stale, sweep processes whose
 #      command line matches the gateway launch patterns.
 #      Tree kill is mandatory: unihive.exe is only a launcher stub, the real
@@ -32,27 +32,90 @@ $Sentinel   = Join-Path $LogDir '.stop_watchdog'
 "user-initiated stop at $(Get-Date -Format o)" | Set-Content -Path $Sentinel -Encoding UTF8
 Write-Output "wrote stop sentinel: $Sentinel"
 
-# 2) gateway process tree
+# 1.5) 优雅关停: 先让网关自己跑 stop()。
 #
-# taskkill /T 是唯一可靠的杀法: launcher (unihive.exe) -> python.exe (uvicorn)
-# -> tqcenter worker 是三层父子链, Stop-Process launcher 只断第一层。
+# 为什么必须走这一步: taskkill /T /F 是 TerminateProcess, atexit 不执行,
+# tqcenter 的 CloseConnect 也就不会发出去 —— TQ 量化终端里每次重启都会
+# 多两条僵尸 run (strategy_instances=2)。stop() 里依次关策略进程
+# (finally: tq.close())、上游 client、tq 池 worker (CloseConnect)。
+#
+# 接口只对回环地址开放, 端口与网关启动时一致 (config.yaml / upstreams.yaml)。
+function Test-GatewayPort {
+    param([int]$Port)
+    try {
+        $c = New-Object Net.Sockets.TcpClient
+        $c.Connect('127.0.0.1', $Port)
+        $c.Close()
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+$GatewayPort = 18080
+try {
+    $portStr = python (Join-Path $ScriptsDir "get_gateway_port.py")
+    if ($LASTEXITCODE -eq 0 -and $portStr) {
+        $parsed = [int]$portStr.Trim()
+        if ($parsed -gt 0) { $GatewayPort = $parsed }
+    }
+} catch {
+    Write-Output "cannot read gateway.port; using $GatewayPort"
+}
+
+if (Test-GatewayPort $GatewayPort) {
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$GatewayPort/api/gateway/shutdown" `
+            -Method Post -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
+        if ($resp.StatusCode -eq 202) {
+            Write-Output "graceful shutdown requested (HTTP 202); waiting up to 20s"
+            $deadline = (Get-Date).AddSeconds(20)
+            while ((Get-Date) -lt $deadline) {
+                if (-not (Test-GatewayPort $GatewayPort)) { break }
+                Start-Sleep -Milliseconds 300
+            }
+            if (Test-GatewayPort $GatewayPort) {
+                Write-Output "gateway still listening after 20s; falling back to taskkill"
+            } else {
+                Write-Output "gateway exited gracefully (port closed)"
+            }
+        }
+    } catch {
+        Write-Output "graceful shutdown unavailable ($($_.Exception.Message)); falling back to taskkill"
+    }
+} else {
+    Write-Output "port $GatewayPort not listening; skipping graceful shutdown"
+}
+
+# 2) gateway process tree (兜底: 优雅关停失败/半途卡住时)
+#
+# launcher -> uvicorn -> 上游 worker 需递归处理, 独立策略分支保留。
 function Stop-ProcessTree {
     param([int]$TargetPid)
     if (-not (Get-Process -Id $TargetPid -EA SilentlyContinue)) {
         Write-Output "pid=$TargetPid already gone"
         return
     }
-    # 必须经 cmd /c 包一层: EAP=Stop 下 `& taskkill ... 2>&1` 会把 stderr 变成
-    # NativeCommandError 并直接终止脚本 (整树 kill 时后一个 pid 必然已死, 100% 命中)。
-    # cmd /c 只回传退出码, stderr 收进 $out, 不抛异常。
-    $out = & cmd /c "taskkill /PID $TargetPid /T /F 2>&1"
-    if ($LASTEXITCODE -eq 0) {
+    # 保留独立策略及其子进程: detached 标志不会改变 Windows 的父 PID,
+    # 因此不能对网关使用 taskkill /T。先从进程快照构建可停止的子树。
+    $processSnapshot = @(Get-CimInstance Win32_Process)
+    function Stop-GatewayBranch {
+        param([int]$BranchPid)
+        $branch = $processSnapshot | Where-Object { $_.ProcessId -eq $BranchPid } | Select-Object -First 1
+        if ($branch -and $branch.CommandLine -match 'strategy_runner\.py') {
+            Write-Output "preserved independent strategy pid=$BranchPid"
+            return
+        }
+        foreach ($child in @($processSnapshot | Where-Object { $_.ParentProcessId -eq $BranchPid })) {
+            Stop-GatewayBranch -BranchPid $child.ProcessId
+        }
+        Stop-Process -Id $BranchPid -Force -EA SilentlyContinue
+    }
+    Stop-GatewayBranch -BranchPid $TargetPid
+    if (-not (Get-Process -Id $TargetPid -EA SilentlyContinue)) {
         Write-Output "stopped tree pid=$TargetPid"
-    } elseif (-not (Get-Process -Id $TargetPid -EA SilentlyContinue)) {
-        # 竞态: 前一个 /T kill 已经把它带走了, taskkill 报"没有找到进程"。
-        Write-Output "pid=$TargetPid gone (already killed with its parent)"
     } else {
-        Write-Output "taskkill pid=$TargetPid failed (exit $LASTEXITCODE): $($out -join ' ')"
+        Write-Output "gateway pid=$TargetPid still alive after stop attempt"
     }
 }
 

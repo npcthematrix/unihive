@@ -47,8 +47,9 @@
       </el-table-column>
       <el-table-column label="类型" width="100">
         <template #default="{ row }">
-          <el-tag v-if="row.cfg.type" size="small" effect="plain" round>
-            {{ row.cfg.type }}
+          <!-- M1: 展示名与「上游总览」同源 (typeText); 原始 type id 放 title 供悬停取回 -->
+          <el-tag v-if="row.cfg.type" size="small" effect="plain" round :title="row.cfg.type">
+            {{ typeText(row.cfg.type) }}
           </el-tag>
           <span v-else class="muted">-</span>
         </template>
@@ -99,12 +100,16 @@
           <span v-else class="muted">-</span>
         </template>
       </el-table-column>
-      <el-table-column v-if="editable" label="操作" width="80" align="center">
+      <!-- M2: 操作列始终渲染, 不可编辑时按钮置灰并给原因; 否则列在
+           entities 加载前后/逃生模式间凭空出现或消失, 整表列宽跳动。 -->
+      <el-table-column label="操作" width="80" align="center">
         <template #default="{ row }">
           <el-button
             size="small"
             text
             type="primary"
+            :disabled="!editable"
+            :title="editable ? undefined : (writeBlocked ? YAML_WRITE_HINT : '配置库尚未加载, 暂不可编辑')"
             :aria-label="`编辑上游 ${row.name} 连接块`"
             @click="openEdit(row.name)"
           >编辑</el-button>
@@ -303,6 +308,7 @@ import {
 } from './upstreams'
 import { isUsableRevision } from './revisions'
 import { describeEntityEditError } from './entityErrors'
+import { typeText } from '@/components/runtime/upstreamTable'
 import UpstreamEditDialog from './UpstreamEditDialog.vue'
 import CfgSearchInput from './CfgSearchInput.vue'
 
@@ -466,6 +472,41 @@ function looksMasked(v: string): boolean {
 }
 
 /**
+ * 热切换类写操作 (上游启用/禁用、disable_dangerous) 的统一错误分流 (L2)。
+ * - 503 config_store_unavailable: yaml 逃生模式, 什么都没落库;
+ * - 500 且回带可用 revision: 实体行已写入但运行时热切换未完成, 交给
+ *   onPersisted 消费新 revision, 否则下次点击必撞 409;
+ * - 其余: 409 版本冲突触发父层重拉, 其他错误原样提示。
+ */
+function handleHotToggleError(
+  e: unknown,
+  onPersisted: (version: ConfigRevision) => void,
+): void {
+  const errData = (
+    e as { response?: { data?: { error?: string; version?: unknown } } }
+  )?.response?.data
+  if (errData?.error === 'config_store_unavailable') {
+    ElMessage.error(
+      '配置库不可用 (网关以 YAML 逃生模式启动), 无法热切换; 请移除 UNIHIVE_CONFIG_SOURCE=yaml 后以默认模式重启网关',
+    )
+    return
+  }
+  const version = errData?.version
+  if (isUsableRevision(version)) {
+    onPersisted(version)
+    ElMessage.warning('配置已写入配置库, 但运行时热切换未完成, 重启网关后生效')
+    return
+  }
+  const msg = errorMessage(e, '操作失败')
+  if (msg.includes('version_conflict') || msg.includes('revision 不一致')) {
+    ElMessage.error('配置版本已变更, 已重新拉取最新配置, 请再点一次')
+    emit('writeConflict')
+  } else {
+    ElMessage.error(msg)
+  }
+}
+
+/**
  * 热切换上游启用/禁用:
  * - 禁用是破坏性操作 (接口立即从 /mcp 消失 + 断开连接), 先弹确认框;
  * - 成功后向 ConfigView 冒泡, 由父层不可变 patch config.upstreams 与 version;
@@ -481,6 +522,7 @@ async function onToggle(row: UpstreamRow): Promise<void> {
         `确认禁用上游「${row.name}」?\n\n禁用后其 MCP 接口将立即从对外 /mcp 移除, 并断开该上游的运行时连接。状态已持久化, 重新启用即可恢复 (多上游共用的接口会保留到最后一个上游禁用)。`,
         '禁用上游确认',
         {
+          customClass: 'cfg-confirm-box',
           confirmButtonText: '禁用',
           cancelButtonText: '取消',
           type: 'warning',
@@ -525,36 +567,18 @@ async function onToggle(row: UpstreamRow): Promise<void> {
       )
     }
   } catch (e: unknown) {
-    const errData = (
-      e as { response?: { data?: { error?: string; version?: unknown } } }
-    )?.response?.data
-    // 503 config_store_unavailable: yaml 逃生模式, 配置库不可用, 什么都没落库
-    if (errData?.error === 'config_store_unavailable') {
-      ElMessage.error(
-        '配置库不可用 (网关以 YAML 逃生模式启动), 无法热切换; 请移除 UNIHIVE_CONFIG_SOURCE=yaml 后以默认模式重启网关',
-      )
-    } else if (isUsableRevision(errData?.version)) {
-      // 500 runtime toggle failed: enabled 已写实体行并回带新 revision。
-      // 必须消费掉它并对齐 enabled 态 —— 否则 UI 仍显示旧状态、
-      // 本地 revision 陈旧, 用户下一次点击必然撞 409。重启网关即收敛到目标态。
+    // 500 runtime toggle failed: enabled 已写实体行并回带新 revision, 对齐 enabled 态;
+    // 重启网关即收敛到目标态。
+    handleHotToggleError(e, (version) => {
       emit('changed', {
         name: row.name,
         enabled: next,
-        version: errData!.version as string | number,
+        version,
         connected: false,
         toolsAdded: [],
         toolsRemoved: [],
       })
-      ElMessage.warning('配置已写入配置库, 但运行时热切换未完成, 重启网关后生效')
-    } else {
-      const msg = errorMessage(e, '操作失败')
-      if (msg.includes('version_conflict') || msg.includes('revision 不一致')) {
-        ElMessage.error('配置版本已变更, 已重新拉取最新配置, 请再点一次')
-        emit('writeConflict')
-      } else {
-        ElMessage.error(msg)
-      }
-    }
+    })
   } finally {
     const pending = new Set(toggling.value)
     pending.delete(row.name)
@@ -599,6 +623,7 @@ async function onToggleKillSwitch(): Promise<void> {
         '确认封禁所有 dangerous 工具?\n\n封禁后所有 dangerous: true 的 MCP 接口将立即从对外 /mcp 移除 (主要是写操作类), 状态已持久化; 再次点击该开关即可解除封禁并恢复发布。',
         '封禁危险工具确认',
         {
+          customClass: 'cfg-confirm-box',
           confirmButtonText: '封禁',
           cancelButtonText: '取消',
           type: 'warning',
@@ -630,29 +655,10 @@ async function onToggleKillSwitch(): Promise<void> {
       )
     }
   } catch (e: unknown) {
-    const errData = (
-      e as { response?: { data?: { error?: string; version?: unknown } } }
-    )?.response?.data
-    if (errData?.error === 'config_store_unavailable') {
-      ElMessage.error(
-        '配置库不可用 (网关以 YAML 逃生模式启动), 无法热切换; 请移除 UNIHIVE_CONFIG_SOURCE=yaml 后以默认模式重启网关',
-      )
-    } else if (isUsableRevision(errData?.version)) {
-      // 500: 已写实体行并回带新 revision, 必须消费掉避免后续 409。
-      emit('killSwitchChanged', {
-        disabled: next,
-        version: errData!.version as ConfigRevision,
-      })
-      ElMessage.warning('配置已写入配置库, 但运行时热切换未完成, 重启网关后生效')
-    } else {
-      const msg = errorMessage(e, '操作失败')
-      if (msg.includes('version_conflict') || msg.includes('revision 不一致')) {
-        ElMessage.error('配置版本已变更, 已重新拉取最新配置, 请再点一次')
-        emit('writeConflict')
-      } else {
-        ElMessage.error(msg)
-      }
-    }
+    // 500: 已写实体行并回带新 revision, 必须消费掉避免后续 409。
+    handleHotToggleError(e, (version) => {
+      emit('killSwitchChanged', { disabled: next, version })
+    })
   } finally {
     killSwitchBusy.value = false
   }
@@ -829,6 +835,14 @@ function resetPoolDraft(): void {
 
 async function onSavePool(): Promise<void> {
   if (!poolConfig.value || poolSaving.value) return
+  // H1: 拿不到数字 revision 时不放行 —— 不传 revision 等于跳过乐观锁,
+  // 会在配置版本未知 (尚未加载 / 加载失败) 时静默覆盖别的会话的改动。
+  // revision 0 是合法初值, 故用 typeof 而非真值判断。
+  const revision = props.config?.version
+  if (typeof revision !== 'number' || !Number.isFinite(revision)) {
+    ElMessage.warning('尚未取得配置版本号, 请先点击「刷新」后再保存')
+    return
+  }
   poolSaving.value = true
   try {
     const result = await updatePoolConfig(
@@ -838,8 +852,7 @@ async function onSavePool(): Promise<void> {
         tdx_quant_worker_threads: poolDraft.tdx_quant_worker_threads,
         tdx_quant_strategy_instances: poolDraft.tdx_quant_strategy_instances,
       },
-      // revision 0 是合法初值; |"" 跳过乐观锁; 非空 Number 走检查
-      { revision: typeof props.config?.version === 'number' ? props.config.version : undefined },
+      { revision },
     )
     poolEditState.value = result
     if (result.changed) {

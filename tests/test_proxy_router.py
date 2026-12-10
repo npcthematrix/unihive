@@ -402,3 +402,55 @@ class TestNormalizationRunsOffEventLoop:
 
         with pytest.raises(ValueError, match="bad frame"):
             await router._normalize_off_loop(boom, {})
+
+
+class _SlowTdxQuant(FakeTdxQuant):
+    """带内部预算的慢客户端: 模拟 TdxQuantClient.call_budget_sec。"""
+
+    def __init__(self, *, delay: float, budget: float, **kwargs):
+        super().__init__(**kwargs)
+        self.delay = delay
+        self.call_budget_sec = budget
+
+    async def call_tool(self, tool, params):
+        await asyncio.sleep(self.delay)
+        return await super().call_tool(tool, params)
+
+
+class TestClientBudgetFloor:
+    """路由的 per_upstream_timeout 必须让路给客户端内部预算 (2026-11-25)。
+
+    背景: 路由 10s、TdxQuantClient 内部 12s 时, 路由先取消, 客户端的失败
+    计数 / 超时重生 / 槽位释放全被跳过, 上游卡死也会一直显示 HEALTHY。
+    """
+
+    @pytest.mark.asyncio
+    async def test_chain_timeout_floored_to_client_budget(self):
+        tdx = _SlowTdxQuant(delay=0.2, budget=0.5)
+        router = Router(
+            upstreams={"tdx_quant": tdx},
+            routing_config={"get_market_data": {"chain": ["tdx_quant"]}},
+            upstream_tool_mapping={"get_market_data": {"tdx_quant": "get_market_data"}},
+            per_upstream_timeout=0.05,
+        )
+        result = await router.route("get_market_data", {"stock_list": ["600519.SH"]})
+        assert result.success is True, result.error
+        assert result.source == "tdx_quant"
+
+    @pytest.mark.asyncio
+    async def test_proxy_timeout_floored_to_client_budget(self, tmp_yaml):
+        tmp_yaml.write_text("proxy:\n  enabled: true\n", encoding="utf-8")
+        proxy = ProxySettings(tmp_yaml)
+        mootdx2 = FakeMooTDX2()
+        tdx = _SlowTdxQuant(delay=0.2, budget=0.5)
+        router = Router(
+            upstreams={"mootdx2": mootdx2, "tdx_quant": tdx},
+            routing_config={"get_quote": {"chain": ["mootdx2"]}},
+            upstream_tool_mapping={},
+            per_upstream_timeout=0.05,
+            proxy_settings=proxy,
+        )
+        result = await router.route("get_quote", {"code": "600519.SH"})
+        assert result.success is True, result.error
+        assert result.source == "tdx_quant", "预算内不应被路由取消并回落"
+        assert mootdx2.calls == []

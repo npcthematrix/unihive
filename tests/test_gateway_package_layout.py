@@ -69,6 +69,14 @@ EXPECTED_METHODS = [
     "preview_config_upgrade",
     "apply_config_upgrade",
     "_rollback_config_upgrade_locked",
+    # cfquant catalog publish
+    "publish_cfquant_tools",
+    # strategy lifecycle (本地 TDX 策略进程)
+    "list_strategies",
+    "start_strategy",
+    "stop_strategy",
+    "strategy_logs",
+    "stop_all_strategies",
     # cached execution
     "_execute_cached",
     # mcp tools
@@ -120,6 +128,12 @@ def test_defining_modules_are_submodules():
         "apply_tool_edit": "config_edits",
         "set_upstream_enabled": "hot_toggle",
         "_spawn_late_start": "upstreams",
+        "publish_cfquant_tools": "cfquant",
+        "start_strategy": "strategies",
+        "stop_strategy": "strategies",
+        "list_strategies": "strategies",
+        "strategy_logs": "strategies",
+        "stop_all_strategies": "strategies",
     }
     for method, sub in expected_submodule.items():
         mod = inspect.getmodule(getattr(GatewayServer, method))
@@ -167,12 +181,14 @@ EXPECTED_MODULES = {
     "__main__.py",
     "_helpers.py",
     "cached_calls.py",
+    "cfquant.py",
     "config_edits.py",
     "config_upgrade.py",
     "hot_toggle.py",
     "http.py",
     "lifecycle.py",
     "mcp_tools.py",
+    "strategies.py",
     "upstreams.py",
 }
 
@@ -197,7 +213,7 @@ def test_file_size_limits():
 
 def test_submodules_use_module_qualified_registry_call():
     """含工具摘挂的子模块必须写 registry.register_tool, 不能 from-import 裸调。"""
-    for name in ("hot_toggle.py", "config_edits.py", "config_upgrade.py"):
+    for name in ("hot_toggle.py", "config_edits.py", "config_upgrade.py", "cfquant.py"):
         text = (PKG_DIR / name).read_text(encoding="utf-8")
         assert "registry.register_tool(" in text, name
         # 裸 from ..core.registry import register_tool 会让 facade patch 分叉

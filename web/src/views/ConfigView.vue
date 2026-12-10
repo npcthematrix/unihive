@@ -53,7 +53,7 @@
     </nav>
     </div>
 
-    <!-- 7 个 panel, 切换只显示 active。
+    <!-- 8 个 panel, 切换只显示 active。
          .view-body 让这块成为本页唯一的滚动容器 —— 页头与子标签固定不动,
          滚动条落在标签栏之下, 而不是从窗口顶边拉到底边 (el-main 不再滚)。
          加载告警落在这里 (滚动区首屏可见, 读正文时跟着滚走)。 -->
@@ -161,6 +161,21 @@
       </section>
 
       <section
+        v-show="activeTab === 'cfquant'"
+        id="cfg-panel-cfquant"
+        role="tabpanel"
+        tabindex="0"
+        aria-labelledby="cfg-tab-cfquant"
+      >
+        <CfquantPanel
+          :active="activeTab === 'cfquant'"
+          :editable="isDbMode"
+          :write-blocked="isYamlEscape"
+          @changed="onCfquantPublished"
+        />
+      </section>
+
+      <section
         v-show="activeTab === 'cache'"
         id="cfg-panel-cache"
         role="tabpanel"
@@ -226,6 +241,7 @@ import { createConfigPageLoader } from './config/pageLoader'
 import UpstreamsPanel from './config/UpstreamsPanel.vue'
 import MappingPanel from './config/MappingPanel.vue'
 import ToolsPanel from './config/ToolsPanel.vue'
+import CfquantPanel from './config/CfquantPanel.vue'
 import CachePanel from './config/CachePanel.vue'
 import ProxyPanel from './config/ProxyPanel.vue'
 import DatabasePanel from './config/DatabasePanel.vue'
@@ -377,12 +393,13 @@ const copyReady = computed(() => {
  *
  * 表身由 TAB_KEYS 派生 + Record<TabKey, …> 穷尽: 三处各列一遍 7 个 key 的旧写法
  * 加标签时只会漏一处 (TS 只校验 TAB_TITLES, 漏了 TABS 就是那个标签凭空不出现)。
- * 出厂更新没有静态计数 (模板 hash 信号在面板内拉取展示), 给空对象即可。
+ * 出厂更新/CFQuant 目录没有静态计数 (各自面板内拉取展示), 给空对象即可。
  */
 const tabMeta = computed<Record<TabKey, { count?: number; attention?: number }>>(() => ({
   upstreams: { count: upstreamsCount.value },
   mapping: { count: mappingCount.value },
   tools: { count: toolsCount.value },
+  cfquant: {},
   cache: { count: ttlCount.value },
   proxy: { count: coverageCount.value },
   // 配置库角标是「用户改动实体行数」, 属待处理信号, 不是实体总数
@@ -443,6 +460,18 @@ function onToolEdited(payload: {
   previouslyPublished: boolean
   changed: boolean
 }) {
+  if (config.value) {
+    config.value = { ...config.value, version: payload.revision }
+  }
+  void loadEntities()
+  void loadInterfaceTools()
+}
+
+/**
+ * CFQuant 目录发布/下架成功: 回写乐观锁 revision, 重拉实体摘要与工具清单
+ * (发布态变化会直接反映在 /api/interfaces 与工具规格 tab)。
+ */
+function onCfquantPublished(payload: { revision: number }) {
   if (config.value) {
     config.value = { ...config.value, version: payload.revision }
   }

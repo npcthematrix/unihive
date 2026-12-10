@@ -12,9 +12,10 @@ import {
   Connection,
   DataLine,
   Document,
-  Files,
   Grid,
+  Promotion,
   Setting,
+  VideoPlay,
 } from '@element-plus/icons-vue'
 
 export interface MenuItem {
@@ -30,5 +31,6 @@ export const MENU: readonly MenuItem[] = [
   { path: '/interfaces', title: 'MCP APIs', icon: Connection },
   { path: '/config', title: '配置信息', icon: Setting },
   { path: '/omni', title: 'OMNI板块管理', icon: Grid },
-  { path: '/mcp-browser', title: 'MCP 浏览器', icon: Files },
+  { path: '/tdx-strategies', title: 'TQ量化策略管理', icon: VideoPlay },
+  { path: '/lumi-broker', title: 'LUMI助手', icon: Promotion },
 ]

@@ -208,16 +208,16 @@ tools:
     type: int
     description: '`0`=新股申购，`1`=新发债，`2`=两者都返回'
     enum:
-    - '0'
-    - '1'
-    - '2'
+    - 0
+    - 1
+    - 2
   - name: ipo_date
     required: false
     type: int
     description: '`0`=只返回今天，`1`=今天及以后'
     enum:
-    - '0'
-    - '1'
+    - 0
+    - 1
 - name: get_trackzs_etf_info
   description: 获取跟踪某一指数的全部ETF基金信息。
   routing: get_trackzs_etf_info
@@ -250,6 +250,30 @@ tools:
     required: true
     type: str
     description: 结束日期
+- name: get_pricevol
+  description: 获取价量分布数据
+  routing: get_pricevol
+  upstream_tool_mapping:
+    tdx_quant: get_pricevol
+  cache_ttl_key: historical
+  dangerous: false
+  params:
+  - name: stock_list
+    required: true
+    type: List[str]
+    description: 股票代码列表
+- name: get_match_stkinfo
+  description: 按名称/拼音/代码模糊查证券
+  routing: get_match_stkinfo
+  upstream_tool_mapping:
+    tdx_quant: get_match_stkinfo
+  cache_ttl_key: ticker_list
+  dangerous: false
+  params:
+  - name: key_word
+    required: true
+    type: str
+    description: 查询关键字；用户输入股票名时把股票名填入此参数
 - name: get_financial_data
   description: 获取财务报表数据（字段 FN1~FN584），需要客户端下载专业财务数据包。
   routing: get_financial_data
@@ -303,11 +327,11 @@ tools:
     type: int
     description: 报告期月日：`331`=一季报，`630`=中报，`930`=三季报，`1231`=年报；`0` 返回最新
     enum:
-    - '0'
-    - '1231'
-    - '331'
-    - '630'
-    - '930'
+    - 0
+    - 331
+    - 630
+    - 930
+    - 1231
 - name: get_gpjy_value
   description: 获取股票市场交易数据（字段 GP1~GP46），包含：股东人数、龙虎榜、融资融券、大宗交易、陆股通、涨停数据等。
   routing: get_gpjy_value
@@ -357,10 +381,10 @@ tools:
     type: int
     description: 报告期：`331`/`630`/`931`/`1231`
     enum:
-    - '1231'
-    - '331'
-    - '630'
-    - '931'
+    - 331
+    - 630
+    - 931
+    - 1231
 - name: get_bkjy_value
   description: 获取板块级别市场交易数据（字段 BK5~BK19），包含：PE/PB/PS/PC、市值、涨跌停数、融资融券等。
   routing: get_bkjy_value
@@ -410,10 +434,10 @@ tools:
     type: int
     description: 报告期：`331`/`630`/`931`/`1231`
     enum:
-    - '1231'
-    - '331'
-    - '630'
-    - '931'
+    - 331
+    - 630
+    - 931
+    - 1231
 - name: get_scjy_value
   description: 获取市场整体宏观交易数据（字段 SC01~SC42），包含：融资融券、陆股通、涨停、打板资金、ETF规模、新开户等。无需传 `stock_list`。
   routing: get_scjy_value
@@ -455,10 +479,10 @@ tools:
     type: int
     description: 报告期：`331`/`630`/`931`/`1231`
     enum:
-    - '1231'
-    - '331'
-    - '630'
-    - '931'
+    - 331
+    - 630
+    - 931
+    - 1231
 - name: get_gp_one_data
   description: 获取股票单个数据字段（字段 GO1~GO47，不按时间序列，返回当前值），包含：发行价、一致预期EPS、解禁日、机构持股、业绩预告等。
   routing: get_gp_one_data
@@ -492,8 +516,8 @@ tools:
     type: int
     description: '`0`=只返回代码，`1`=返回代码和名称'
     enum:
-    - '0'
-    - '1'
+    - 0
+    - 1
 - name: get_sector_list
   description: 获取 A 股全部板块代码列表（相当于 `get_stock_list('10')`）。
   routing: get_sector_list
@@ -507,11 +531,11 @@ tools:
     type: int
     description: '`0`=全部板块；`1`=行业板块；`2`=概念板块；`3`=地区板块；`4`=自定义板块'
     enum:
-    - '0'
-    - '1'
-    - '2'
-    - '3'
-    - '4'
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
 - name: get_stock_list_in_sector
   description: 获取板块内股票列表
   routing: get_stock_list_in_sector
@@ -657,13 +681,38 @@ tools:
     type: List[str]
     description: 股票代码列表，为空则取消全部订阅
 - name: get_subscribe_hq_stock_list
-  description: 下载通达信特定文件数据（十大股东、ETF申赎数据、舆情、综合信息等）。
+  description: 获取已订阅股票列表
   routing: get_subscribe_hq_stock_list
   upstream_tool_mapping:
     tdx_quant: get_subscribe_hq_stock_list
   cache_ttl_key: null
   dangerous: false
   params: []
+- name: download_file
+  description: 下载通达信特定文件数据（十大股东、ETF申赎数据、舆情、综合信息等）。
+  routing: download_file
+  upstream_tool_mapping:
+    tdx_quant: download_file
+  cache_ttl_key: null
+  dangerous: true
+  params:
+  - name: stock_code
+    required: false
+    type: str
+    description: 目标股票代码；留空时接口回落到 `'688318.SH'`
+  - name: down_time
+    required: false
+    type: str
+    description: 数据时间点，格式 `'YYYYMMDD'` 或 `'YYYYMMDDHHMMSS'`；留空取当前时间
+  - name: down_type
+    required: false
+    type: int
+    description: '`1`=十大股东，`2`=ETF申赎，`3`=舆情，`4`=综合信息'
+    enum:
+    - 1
+    - 2
+    - 3
+    - 4
 - name: send_message
   description: 发送消息到客户端
   routing: send_message
@@ -720,9 +769,6 @@ tools:
     required: false
     type: List[str]
     description: 买卖标记：`0`=买入，`1`=卖出
-    enum:
-    - '0'
-    - '1'
   - name: warn_type_list
     required: false
     type: List[str]
@@ -878,11 +924,11 @@ tools:
   - name: stock_code
     required: false
     type: str
-    description: ''
+    description: 单只股票代码，如 `'600519.SH'`；与 `stock_data` 属于同一标的
   - name: stock_period
     required: false
     type: str
-    description: ''
+    description: K线周期，须与 `stock_data` 的周期一致，默认 `'1d'`
   - name: stock_data
     required: false
     type: List[dict]
@@ -896,11 +942,11 @@ tools:
     type: int
     description: '`0`=不复权，`1`=前复权，`2`=后复权'
     enum:
-    - '0'
-    - '1'
-    - '2'
+    - 0
+    - 1
+    - 2
 - name: formula_set_data_info
-  description: 向公式设置数据信息
+  description: 只声明「哪只股票、哪段区间」，K线由接口自己取，替代 `formula_set_data` 手工塞数据。
   routing: formula_set_data_info
   upstream_tool_mapping:
     tdx_quant: formula_set_data_info
@@ -910,29 +956,33 @@ tools:
   - name: stock_code
     required: false
     type: str
-    description: ''
+    description: 单只股票代码，如 `'600519.SH'`
   - name: stock_period
     required: false
     type: str
-    description: ''
+    description: K线周期，默认 `'1d'`
   - name: start_time
     required: false
     type: str
-    description: ''
+    description: 开始日期，格式 `'YYYYMMDD'`；`count=0` 时生效
   - name: end_time
     required: false
     type: str
-    description: ''
+    description: 结束日期，格式 `'YYYYMMDD'`；`count=0` 时生效
   - name: count
     required: false
     type: int
-    description: ''
+    description: 大于 0 按条数（最多24000）；等于 0 按 start_time/end_time；-1 取全部；-2 无序列数据
   - name: dividend_type
     required: false
     type: int
-    description: ''
+    description: '`0`=不复权，`1`=前复权，`2`=后复权'
+    enum:
+    - 0
+    - 1
+    - 2
 - name: formula_zb
-  description: 调用指标公式
+  description: 在已设置的K线上下文上计算已保存的指标公式（MA/MACD 这类），返回每条输出线的序列。
   routing: formula_zb
   upstream_tool_mapping:
     tdx_quant: formula_zb
@@ -942,17 +992,17 @@ tools:
   - name: formula_name
     required: false
     type: str
-    description: ''
+    description: 指标公式名称（区分大小写，须已在通达信公式管理器保存）
   - name: formula_arg
     required: false
     type: str
-    description: ''
+    description: 逗号分隔的数字字符串，最多16个参数，如 `'12,26,9'`；公式无参数时留空
   - name: xsflag
     required: false
     type: int
-    description: ''
+    description: 精度控制，`-1` 返回默认精度，最大可返回8位小数
 - name: formula_xg
-  description: 调用选股公式
+  description: 在已设置的K线上下文上计算已保存的条件选股公式，返回 `0/1` 信号序列。
   routing: formula_xg
   upstream_tool_mapping:
     tdx_quant: formula_xg
@@ -962,13 +1012,13 @@ tools:
   - name: formula_name
     required: false
     type: str
-    description: ''
+    description: 选股公式名称（区分大小写，须已在通达信公式管理器保存）
   - name: formula_arg
     required: false
     type: str
-    description: ''
+    description: 逗号分隔的数字字符串，最多16个参数；公式无参数时留空
 - name: formula_exp
-  description: 调用表达式公式
+  description: 在已设置的K线上下文上计算已保存的专家系统公式（ENTERLONG/EXITLONG 这类买卖信号）。
   routing: formula_exp
   upstream_tool_mapping:
     tdx_quant: formula_exp
@@ -1050,6 +1100,58 @@ tools:
   - name: formula_name
     required: true
     type: str
+    description: 指标公式名称（区分大小写，须已保存）
+  - name: formula_arg
+    required: false
+    type: str
+    description: 公式参数字符串，如 `'12,26,9'`
+  - name: xsflag
+    required: false
+    type: int
+    description: 小数位控制，`-1` 用公式默认精度
+  - name: return_count
+    required: false
+    type: int
+    description: 每只股票返回结果数量
+  - name: return_date
+    required: false
+    type: bool
+    description: 是否返回日期
+  - name: stock_list
+    required: true
+    type: List[str]
+    description: 股票代码列表
+  - name: stock_period
+    required: false
+    type: str
+    description: K线周期，默认 `'1d'`
+  - name: start_time
+    required: false
+    type: str
+    description: 开始日期
+  - name: end_time
+    required: false
+    type: str
+    description: 结束日期
+  - name: count
+    required: false
+    type: int
+    description: K线数量
+  - name: dividend_type
+    required: false
+    type: int
+    description: 复权类型
+- name: formula_process_mul_exp
+  description: 批量调用专家系统公式
+  routing: formula_process_mul_exp
+  upstream_tool_mapping:
+    tdx_quant: formula_process_mul_exp
+  cache_ttl_key: null
+  dangerous: true
+  params:
+  - name: formula_name
+    required: true
+    type: str
     description: 专家公式名称
   - name: formula_arg
     required: false
@@ -1091,6 +1193,160 @@ tools:
     required: false
     type: int
     description: 复权类型数值
+- name: formula_get_all
+  description: 获取公式列表
+  routing: formula_get_all
+  upstream_tool_mapping:
+    tdx_quant: formula_get_all
+  cache_ttl_key: null
+  dangerous: true
+  params:
+  - name: formula_type
+    required: false
+    type: int
+    description: '`0` 技术指标公式`1` 条件选股公式`2` 专家系统公式'
+    enum:
+    - 0
+    - 1
+    - 2
+- name: formula_get_info
+  description: 获取公式详情
+  routing: formula_get_info
+  upstream_tool_mapping:
+    tdx_quant: formula_get_info
+  cache_ttl_key: null
+  dangerous: true
+  params:
+  - name: formula_type
+    required: false
+    type: int
+    description: '`0` 指标；`1` 选股；`2` 专家'
+    enum:
+    - 0
+    - 1
+    - 2
+  - name: formula_code
+    required: true
+    type: str
+    description: 公式代码
+- name: formula_by_src
+  description: 把公式源码直接当参数传进来算，不用先在公式管理器里保存、也不用 `formula_set_data_info` 设上下文。
+  routing: formula_by_src
+  upstream_tool_mapping:
+    tdx_quant: formula_by_src
+  cache_ttl_key: null
+  dangerous: true
+  params:
+  - name: formula_src
+    required: true
+    type: str
+    description: 通达信公式源码，多条语句用分号分隔，如 `'MA5:MA(C,5);MA10:MA(C,10);'`；不能为空
+  - name: stock_list
+    required: true
+    type: List[str]
+    description: 股票代码列表，如 `['000001.SZ', '600519.SH']`
+  - name: stock_period
+    required: false
+    type: str
+    description: K线周期，默认 `'1d'`；取值同 `get_market_data` 的 period
+  - name: start_time
+    required: false
+    type: str
+    description: 开始日期，格式 `'YYYYMMDD'`；`count<=0` 时生效
+  - name: end_time
+    required: false
+    type: str
+    description: 结束日期，格式 `'YYYYMMDD'`；`count<=0` 时生效
+  - name: count
+    required: false
+    type: int
+    description: K线条数。大于 0 取最近 n 条；等于 0 且未给起止日期时取全部；-1 取全部；-2 无序列数据
+  - name: return_count
+    required: false
+    type: int
+    description: 每条输出线返回最近多少个值，默认 `1`
+  - name: return_date
+    required: false
+    type: bool
+    description: '`True` 时每个值带上日期，默认 `False`'
+  - name: xsflag
+    required: false
+    type: int
+    description: 小数位控制，`-1` 用公式默认精度，最大 8 位
+  - name: dividend_type
+    required: false
+    type: int
+    description: '`0`=不复权，`1`=前复权，`2`=后复权'
+    enum:
+    - 0
+    - 1
+    - 2
+  - name: formula_type
+    required: false
+    type: int
+    description: '`0`=按技术指标公式解析（默认），`1`=按条件选股公式解析'
+    enum:
+    - 0
+    - 1
+- name: formula_by_file
+  description: 从本地文本文件读取公式源码后批量执行，参数与返回值和 `formula_by_src` 完全一致。
+  routing: formula_by_file
+  upstream_tool_mapping:
+    tdx_quant: formula_by_file
+  cache_ttl_key: null
+  dangerous: true
+  params:
+  - name: formula_file
+    required: true
+    type: str
+    description: 公式源码文件的路径，不能为空
+  - name: stock_list
+    required: true
+    type: List[str]
+    description: 股票代码列表
+  - name: stock_period
+    required: false
+    type: str
+    description: K线周期，默认 `'1d'`
+  - name: start_time
+    required: false
+    type: str
+    description: 开始日期，格式 `'YYYYMMDD'`
+  - name: end_time
+    required: false
+    type: str
+    description: 结束日期，格式 `'YYYYMMDD'`
+  - name: count
+    required: false
+    type: int
+    description: K线条数，语义同 `formula_by_src`
+  - name: return_count
+    required: false
+    type: int
+    description: 每条输出线返回最近多少个值
+  - name: return_date
+    required: false
+    type: bool
+    description: 是否给每个值带上日期
+  - name: xsflag
+    required: false
+    type: int
+    description: 小数位控制
+  - name: dividend_type
+    required: false
+    type: int
+    description: '`0`=不复权，`1`=前复权，`2`=后复权'
+    enum:
+    - 0
+    - 1
+    - 2
+  - name: formula_type
+    required: false
+    type: int
+    description: '`0`=技术指标公式，`1`=条件选股公式'
+    enum:
+    - 0
+    - 1
 - name: stock_account
   description: 获取资金账户句柄
   routing: stock_account

@@ -120,6 +120,23 @@ class _TdxQuantDraining(Exception):
     """close/reconnect 正在排空在途调用, 新请求应快速失败。"""
 
 
+#: 抢 call_limit 槽位的等待上限。闸门满表示上游饱和, 不是故障: 给一个短
+#: 排队窗口吸收突发 (第 3 个请求等前两个之一结束), 等不到就快速失败。
+#: 旧值 0.05s 太短 —— 两路在途时任何第三个请求都会立刻熔断。
+_GATE_WAIT_SEC = 0.5
+
+#: 健康探针用的 TQ 方法。**不要用 get_user_sector**:
+#: tqcenter 的 get_user_sector 内部异常时会调 ``_reInitialize()`` 把
+#: ``_initialized`` 置 False, 然后吞掉异常返回 ``[]``; 下一次任何 TQ 调用都会
+#: 在 ``_auto_initialize()`` 里静默 InitConnect 一次 —— 终端「TQ 策略管理」
+#: 就多一条 ``unihive_gateway_1.py-N`` 记录 (旧连接不 CloseConnect, 一直显示
+#: 运行), 而 Python 侧看不到任何异常。探针每 60s 跑一次 = 一分钟一条, 几十
+#: 分钟就几十条 (2026-11-25 实测复现)。
+#: get_sector_list 在同一环境实测稳定: 返回 587 字节, ``_initialized`` 保持
+#: True, run_id 不变。
+_HEALTH_PROBE_METHOD = "get_sector_list"
+
+
 #: 依赖进程级公式输入缓冲的接口, 必须互斥, 避免 MCP 多会话交叉覆盖。
 _FORMULA_STATEFUL_TOOLS: frozenset[str] = frozenset({
     "formula_set_data",
@@ -181,8 +198,6 @@ class TdxQuantClient:
         self._inflight = 0
         self._draining = False
         self._cooldown_until = 0.0
-        # "pool" = 饱和熔断, worker 空闲后可直接恢复; "failures" 才走 start/reconnect。
-        self._unavail_reason: Optional[str] = None
 
     @property
     def status(self) -> UpstreamStatus:
@@ -195,6 +210,17 @@ class TdxQuantClient:
         # 之前只有 HEALTHY 才 is_available, reconnect 失败期间 router 会
         # 直接跳过, 降级路径走错。改为对齐 UpstreamClient / OmniClient。
         return self._status in (UpstreamStatus.HEALTHY, UpstreamStatus.DEGRADED)
+
+    @property
+    def call_budget_sec(self) -> float:
+        """单次调用在客户端内部的最长耗时 (秒)。
+
+        路由层拿它当兜底阈值: 自己的 wait_for 必须比这个预算长, 否则路由
+        先取消, 客户端的 _record_failure / 超时重生 / 槽位记账全来不及跑,
+        上游卡死时状态永远停在 HEALTHY (2026-11-25 实测)。
+        """
+        base = float(self.config.settings.call_timeout_sec)
+        return base + 2.0 if getattr(self, "_pool", None) is not None else base
 
     async def _probe_tdx_remote_port(self) -> bool:
         """探测 TQ 本地端口 (默认 17709) 是否可达。
@@ -225,8 +251,8 @@ class TdxQuantClient:
         """加载 tqcenter + initialize + 启动探活任务。
 
         2026-09-14 重构 (round 9): 探测 17709 端口 (TQ 本地端口), init 后
-        立即调一次轻量接口 (tq.get_user_sector) 验证 TQ 真正可用 (避免
-        init 成功但 TdxW.exe 未登录导致请求失败)。
+        立即调一次轻量接口 (见 ``_HEALTH_PROBE_METHOD``) 验证 TQ 真正可用
+        (避免 init 成功但 TdxW.exe 未登录导致请求失败)。
 
         Returns:
             True: 初始化成功，status=HEALTHY
@@ -260,14 +286,13 @@ class TdxQuantClient:
         if not tq_alive:
             logger.warning(
                 f"[{self.name}] TQ interface inactive (port reachable but "
-                f"tq.get_user_sector failed). Likely cause: TdxW.exe not "
+                f"tq.{_HEALTH_PROBE_METHOD} failed). Likely cause: TdxW.exe not "
                 f"logged in or TQ strategy manager not enabled. "
                 f"status=DEGRADED — health_loop will retry."
             )
             self._status = UpstreamStatus.DEGRADED
         else:
             self._status = UpstreamStatus.HEALTHY
-            self._unavail_reason = None
             self._cooldown_until = 0.0
 
         self._start_health_loop()
@@ -378,29 +403,21 @@ class TdxQuantClient:
                 tq.close()
 
     async def _verify_tq_interface(self) -> bool:
-        """C4: 调一次轻量接口验证 TQ 真正可用。
+        """调一次轻量接口验证 TQ 真正可用。
 
-        2026-09-14 修复: 之前用 isinstance(result, dict) + ErrorId=='0' 判定,
-        但 tqcenter.get_user_sector() 在底层 DLL 失败时返回 [] (list),
-        不是 dict, 也不抛异常 — 任何情况都会被错判为 verify 失败, 永远
-        DEGRADED, call_tool 永远被拒 (死锁)。
+        判定策略: 不依赖返回值内容, 而是 try/except 探测 DLL 链路是否可达;
+        调通 (无论返回 [] 还是有数据) 即视为 OK。
 
-        真实行为 (PYPlugins/user/tqcenter.py:1856-1886):
-        - DLL 正常 + 有数据 → 返回 List[dict]
-        - DLL 正常 + 用户无自选股 → 返回 []
-        - DLL 失败 (TdxW.exe 未登录 / DLL 指针空) → 返回 []  (print 错误但不抛)
-        - ctypes 崩溃 (dll 根本不在) → 抛异常
-
-        判定策略: 不依赖返回值内容, 而是 try/except 探测 DLL 链路是否可达。
-        成功调通(无论返回 [] 还是有数据)即视为 OK。
+        方法选择见 ``_HEALTH_PROBE_METHOD``: 旧实现用 get_user_sector, 它在
+        tqcenter 内部异常时会静默标记重连并吞掉异常 —— 探针本身会制造
+        「每分钟一条 TQ 策略记录」的泄漏, 不能再用。
         """
         if self._tq is None:
             return False
         try:
-            await self._call_tq(method="get_user_sector", timeout=5.0)
-            # 调通即视为 OK: 返回 [] 表示 DLL 通但无数据(可能是用户没建
-            # 自选股, 也可能是 TdxW.exe 未登录), 实际请求的 ErrorId 会
-            # 在 call_tool 阶段自然反映真实状态。
+            await self._call_tq(
+                method=_HEALTH_PROBE_METHOD, timeout=5.0, probe=True
+            )
             return True
         except Exception as e:
             logger.debug(f"[{self.name}] TQ verify exception: {e}")
@@ -510,13 +527,12 @@ class TdxQuantClient:
                 f"{self._fail_count} failed calls (health loop will retry)"
             )
 
-    def _trip_unavailable(self, reason: str, *, kind: str = "failures") -> None:
+    def _trip_unavailable(self, reason: str) -> None:
         """置 UNAVAILABLE 并开冷却窗（幂等）。
 
-        kind=slots: 闸门已满, worker 空出来即可恢复, 不必 close+initialize。
-        kind=failures: DLL/探活失败, 冷却后再 start/reconnect。
+        只用于「链路级失败」(DLL 卡死 / 探活连续失败)。闸门饱和不在此列:
+        饱和是背压, 由 _call_tq 直接快速失败, 不该把整个上游关掉。
         """
-        self._unavail_reason = kind
         cooldown = float(getattr(self.config.settings, "unavailable_cooldown_sec", 30) or 0)
         if cooldown > 0:
             self._cooldown_until = time.monotonic() + cooldown
@@ -589,6 +605,7 @@ class TdxQuantClient:
         method: str | None = None,
         params: dict[str, Any] | None = None,
         sticky: bool = False,
+        probe: bool = False,
     ) -> Any:
         """带 call_limit 闸门的阻塞 DLL 调用。
 
@@ -596,6 +613,8 @@ class TdxQuantClient:
         新请求在槽位满时快速失败, 而不是再往池里堆僵尸。
 
         method= 走策略进程池 (N>1) 或 getattr(tq, method); fn= 留给旧测试。
+        probe=True 是健康探针: 多实例下每个 worker 有自己的锁, 探针不必再
+        抢业务槽位 (旧行为是探针和业务抢同一批槽位, 抢不到还会熔断整个上游)。
         """
         if self._draining:
             raise _TdxQuantDraining()
@@ -622,17 +641,33 @@ class TdxQuantClient:
                     return getattr(self._tq, method)(**payload)
         if fn is None:
             raise TypeError("_call_tq requires fn or method")
-        try:
-            await asyncio.wait_for(self._call_sema.acquire(), timeout=0.05)
-        except asyncio.TimeoutError as exc:
-            self._trip_unavailable(
-                "call_limit 已满 (在途调用仍占 DLL 槽位)",
-                kind="slots",
-            )
-            raise _TdxQuantDraining() from exc
+        # 单实例 (父进程共享一条 DLL 连接) 探针也走闸门, 不额外放并发。
+        bypass_gate = probe and getattr(self, "_pool", None) is not None
+        gate_held = False
+        if not bypass_gate:
+            try:
+                await asyncio.wait_for(
+                    self._call_sema.acquire(), timeout=_GATE_WAIT_SEC
+                )
+                gate_held = True
+            except asyncio.TimeoutError as exc:
+                # 闸门满 = 饱和, 不是故障: 不改状态、不冷却, 让本次快速失败。
+                # 旧实现这里调 _trip_unavailable(kind="slots"), 把整个上游置
+                # UNAVAILABLE 30s —— 一次 50ms 排队换来 30 秒全量不可用。
+                logger.warning(
+                    "[%s] call_limit saturated (%d in flight), rejecting %s",
+                    self.name, self._inflight, method or "call",
+                )
+                raise _TdxQuantDraining() from exc
         self._inflight += 1
         held = True
         loop = asyncio.get_running_loop()
+
+        def _release() -> None:
+            self._inflight -= 1
+            if gate_held:
+                self._call_sema.release()
+
         try:
             if self._draining:
                 raise _TdxQuantDraining()
@@ -640,22 +675,29 @@ class TdxQuantClient:
             fut = loop.run_in_executor(get_tdx_quant_executor(), fn)
             try:
                 return await asyncio.wait_for(asyncio.shield(fut), timeout=wait_timeout)
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                # 超时 / 上层取消: 线程仍在 DLL 里, 槽位必须跟着 future 走。
+                # CancelledError 以前漏到 finally 立刻释放 —— 等于放行第二个
+                # 调用进同一份 DLL, 且 _drain_inflight 以为没人在跑。
                 held = False
 
-                def _on_done(_f) -> None:
-                    def _release() -> None:
-                        self._inflight -= 1
-                        self._call_sema.release()
-
-                    loop.call_soon_threadsafe(_release)
+                def _on_done(f) -> None:
+                    # 必须先取一次 exception(): 超时/取消后线程还在 DLL 里跑,
+                    # 它最终抛的异常没有任何人 await, 回收时 asyncio 会打一条
+                    # ERROR "Future exception was never retrieved"
+                    # (2026-11-26 日志实见: TdxQuantPoolTimeout)。
+                    if not f.cancelled():
+                        f.exception()
+                    try:
+                        loop.call_soon_threadsafe(_release)
+                    except RuntimeError:
+                        pass  # loop 已关闭, 进程正在退出
 
                 fut.add_done_callback(_on_done)
                 raise
         finally:
             if held:
-                self._inflight -= 1
-                self._call_sema.release()
+                _release()
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
         """调用 tq.{tool_name}(**arguments)。
@@ -744,13 +786,10 @@ class TdxQuantClient:
         except asyncio.TimeoutError as e:
             duration_ms = int((time.time() - start_time) * 1000)
             err = classify_exception(e)
-            # 超时是最可靠的「DLL 卡死」信号, 必须计入健康判定 (见 _record_failure)
+            # 超时是最可靠的「DLL 卡死」信号, 必须计入健康判定 (见 _record_failure)。
+            # 饱和不在这里单独熔断: _record_failure 的阈值 (3 次重连 / 10 次降级)
+            # 已经是熔断器, 再叠一个 slots 熔断只会把瞬时排队放大成 30s 不可用。
             self._record_failure()
-            if self._pool_exhausted() or self._call_sema.locked():
-                self._trip_unavailable(
-                    "DLL 调用超时且槽位/线程池已饱和",
-                    kind="slots",
-                )
             return ToolResult(
                 success=False,
                 error=err.message,
@@ -822,7 +861,7 @@ class TdxQuantClient:
         }
 
     async def _health_loop(self):
-        """后台探活：周期性调 tq.get_user_sector()。
+        """后台探活：周期性调 ``_HEALTH_PROBE_METHOD`` (默认 get_sector_list)。
 
         当状态为 UNAVAILABLE 时（启动时 TdxW.exe 未运行），继续以较长间隔
         重试连接，实现"即插即用"——用户后启动 TdxW.exe 后网关能自动恢复。
@@ -845,7 +884,6 @@ class TdxQuantClient:
                 if await self.start():
                     logger.info(f"[{self.name}] reinitialized successfully, resuming health loop")
                     self._fail_count = 0
-                    self._unavail_reason = None
                     self._cooldown_until = 0.0
                     current_interval = interval
                     continue
@@ -859,8 +897,9 @@ class TdxQuantClient:
                 continue
             try:
                 result = await self._call_tq(
-                    method="get_user_sector",
+                    method=_HEALTH_PROBE_METHOD,
                     timeout=5.0,
+                    probe=True,
                 )
                 err = translate_errorid(result)
                 if err and err.error_type == TdxQuantErrorType.DISCONNECTED:
@@ -882,7 +921,6 @@ class TdxQuantClient:
                     )
                 else:
                     self._fail_count = 0
-                    self._unavail_reason = None
                     self._cooldown_until = 0.0
                     self._status = UpstreamStatus.HEALTHY
                     current_interval = interval
@@ -923,7 +961,6 @@ class TdxQuantClient:
                     lambda: self._dll_initialize(tdx_root),
                 )
                 self._fail_count = 0
-                self._unavail_reason = None
                 self._cooldown_until = 0.0
                 self._status = UpstreamStatus.HEALTHY
                 logger.info(f"[{self.name}] reconnected")

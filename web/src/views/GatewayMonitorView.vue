@@ -9,15 +9,16 @@
         <div class="view-actions">
           <span
             class="last-refresh"
-            :class="{ failed: loadError, stale: !loadError && ageSec > STALE_THRESHOLD_SEC }"
-            :title="loadError || undefined"
+            :class="{ failed: currentLoadError, stale: !currentLoadError && currentAgeSec > STALE_THRESHOLD_SEC }"
+            :title="currentLoadError || undefined"
           >
-            {{ refreshLabel }}
+            {{ currentRefreshLabel }}
           </span>
-          <el-button size="small" :icon="Refresh" :loading="manualLoading" @click="load(true)">
+          <el-button size="small" :icon="Refresh" :loading="currentLoading" @click="refreshCurrentTab">
             立即刷新
           </el-button>
-          <el-tooltip :content="autoRefreshHint" placement="top">
+          <el-tooltip :content="autoRefreshHint" placement="top" :enterable="false"
+            :popper-style="{ maxWidth: '360px', lineHeight: '1.6' }">
             <span class="auto-toggle">
               <el-switch v-model="autoRefresh" />
               <span class="auto-label">自动刷新</span>
@@ -53,11 +54,11 @@
                「配置信息」的计数角标共用 (main.css .cfg-subtab-count.is-attention),
                但语义不同 —— 那边灰底是条目总数, 这里告警色才是「有待处理」。 -->
           <span
-            v-if="tab.key === 'pipeline' && totalQueued > 0"
+            v-if="tab.key === 'pipeline' && badgeVisible"
             class="cfg-subtab-count is-attention"
-            :title="`排队 ${queuedCount} · 等待 ${waiterCount}`"
+            :title="badgeTitle"
           >
-            {{ totalQueued }}
+            {{ badgeText }}
           </span>
         </button>
       </nav>
@@ -72,30 +73,23 @@
         tabindex="0"
         aria-labelledby="monitor-tab-overview"
       >
-        <!-- L1: 首拉失败时旧码这里什么都不渲染 (提示条 v-if 要求已加载过),
-             只剩一张空表 + 「暂无匹配的上游」, 把"没加载"说成"没匹配"。 -->
+        <!-- 提示条只在需要用户动作时出现: 首拉未成功 / 手动刷新失败 / 手动模式下快照过期。
+             正常状态 (自动刷新开启 = 随网关状态同步; 关闭且快照新鲜 = 冻结但不过期)
+             不再常驻一条蓝条, 快照时刻改放卡片标题旁。 -->
         <el-alert
-          v-if="!overviewEverLoaded"
-          type="warning"
-          title="上游状态尚未加载"
-          :description="overviewPendingText"
-          show-icon
-          :closable="false"
-          class="overview-stale-alert"
-        />
-        <el-alert
-          v-else
-          type="info"
-          :title="`本页数据已冻结 · ${overviewLabel} · 需要新数据请点「刷新」`"
+          v-if="overviewAlert"
+          :type="overviewAlert.type"
+          :title="overviewAlert.title"
+          :description="overviewAlert.description"
           show-icon
           :closable="false"
           class="overview-stale-alert"
         />
         <UpstreamOverviewPanel
           :rows="upstreamRows"
-          :summary="upstreamSummary"
           :loading="overviewLoading"
           :ever-loaded="overviewEverLoaded"
+          :snapshot-text="overviewSnapshotText"
           @refresh="refreshOverview"
         />
       </section>
@@ -108,9 +102,19 @@
         tabindex="0"
         aria-labelledby="monitor-tab-gateway"
       >
-        <!-- H2: /api/runtime 失败时下面 6 格是上一次成功读取的冻结快照, 必须
-             说出来。旧码这条通道完全静默 (错误不进 loadError), 于是页头报「刷新
-             失败」而本标签照常显示几小时前的 PID / 调用数, 用户无从分辨。 -->
+        <!-- F1: /api/status 失败时「上游健康」两格是上一次成功读取的冻结值, 必须
+             说出来。旧码这条通道只写 respLoadError, 本标签完全不显示, 两格照常
+             亮着绿色「整体健康」, 与页头红色「刷新失败」互相打脸。 -->
+        <el-alert
+          v-if="respLoadError"
+          type="error"
+          :title="respLoadError"
+          :description="statusFrozenText"
+          show-icon
+          :closable="false"
+          class="gateway-alert"
+        />
+        <!-- H2: /api/runtime 失败时「运行态」是上一次成功读取的冻结快照, 同样要说出来。 -->
         <el-alert
           v-if="runtimeLoadError"
           type="error"
@@ -120,25 +124,68 @@
           :closable="false"
           class="gateway-alert"
         />
-        <div class="metric-grid" role="group" aria-label="网关进程指标">
-          <div v-for="s in gatewaySummary" :key="s.label" class="metric-tile">
-            <span class="metric-tile-label">{{ s.label }}</span>
-            <span class="metric-tile-value" :class="s.tone ? `tone-${s.tone}` : ''">
-              <!-- 装饰点 aria-hidden: 状态文案 + 颜色已表意, 点只做强化 -->
-              <span
-                v-if="s.dot"
-                class="metric-dot"
-                :class="`dot-${s.tone ?? 'neutral'}`"
-                aria-hidden="true"
-              />
-              <span class="metric-tile-text">
-                {{ s.value }}
-                <span v-if="s.unit" class="metric-tile-unit">{{ s.unit }}</span>
-              </span>
-            </span>
-          </div>
+        <!-- F2: 通道没报错、但数据超期未更新 (后台节流 / 请求挂起) 的变旧提示 -->
+        <el-alert
+          v-if="freshness.staleNotice"
+          type="warning"
+          :title="freshness.staleNotice"
+          show-icon
+          :closable="false"
+          class="gateway-alert"
+        />
+
+        <!-- L1: 8 格按语义拆成「上游健康」「运行态」两组, 各自一张网格 + 小标题。
+             dl/dt/dd 语义: 读屏按「名称 → 值」配对播报, 不再是一串无关的 span。 -->
+        <div class="metric-groups">
+          <section
+            v-for="g in metricGroups"
+            :key="g.key"
+            class="metric-group"
+            :aria-labelledby="`metric-group-${g.key}`"
+          >
+            <h2 :id="`metric-group-${g.key}`" class="metric-group-title">{{ g.title }}</h2>
+            <dl class="metric-grid">
+              <div
+                v-for="s in g.items"
+                :key="s.label"
+                class="metric-tile"
+                :class="s.tone ? `is-${s.tone}` : ''"
+                :title="s.hint"
+              >
+                <dt class="metric-tile-label">{{ s.label }}</dt>
+                <dd class="metric-tile-value">
+                  <!-- 装饰点 aria-hidden: 状态文案已表意, 颜色只做强化。文字保持正文色 -->
+                  <span
+                    v-if="s.dot"
+                    class="metric-dot"
+                    :class="`dot-${s.tone ?? 'neutral'}`"
+                    aria-hidden="true"
+                  />
+                  <span class="metric-tile-text">
+                    {{ s.value }}
+                    <span v-if="s.unit" class="metric-tile-unit">{{ s.unit }}</span>
+                  </span>
+                </dd>
+                <dd v-if="s.note" class="metric-tile-note">{{ s.note }}</dd>
+              </div>
+            </dl>
+          </section>
         </div>
+        <!-- L2: 数据时刻与刷新节奏分两行; 「上游总览是手动快照」已由该标签自己的
+             冻结提示条说明, 不再塞进这里。 -->
         <p class="metric-note">{{ gatewayFreshText }}</p>
+        <p class="metric-note">{{ gatewayCadenceText }}</p>
+      </section>
+
+      <section
+        v-show="activeTab === 'tq-processes'"
+        id="monitor-panel-tq-processes"
+        role="tabpanel"
+        tabindex="0"
+        aria-labelledby="monitor-tab-tq-processes"
+      >
+        <TqProcessesPanel ref="tqProcesses" :active="activeTab === 'tq-processes'"
+          :auto-refresh="autoRefresh" :now-sec="nowSec" />
       </section>
 
       <!-- ===== 并发 ===== -->
@@ -155,6 +202,7 @@
           :thsdk="thsdkMetrics"
           :upstreams="gatewayStatus?.upstreams"
           :sampled-at="componentSampleAt"
+          :now-sec="nowSec"
           :auto-refresh="autoRefresh"
           :load-error="pipelineLoadError"
         />
@@ -168,6 +216,15 @@
         tabindex="0"
         aria-labelledby="monitor-tab-cache"
       >
+        <!-- H2: 通道没报错、但缓存数据超期未更新时的变旧提示 (有报错由各卡的错误条说明) -->
+        <el-alert
+          v-if="cacheFreshness.staleNotice"
+          type="warning"
+          :title="cacheFreshness.staleNotice"
+          show-icon
+          :closable="false"
+          class="gateway-alert"
+        />
 
         <!-- 顶部 summary: 两层缓存 · 速览 (定位哪层出问题, 权威数值在子标签里) -->
         <CacheSummaryCard
@@ -177,6 +234,8 @@
           :breakdown-error="breakdownLoadError"
           :metrics="metrics"
           :auto-refresh="autoRefresh"
+          :resp-frozen="cacheFreshness.respFrozen"
+          :l1-frozen="cacheFreshness.l1Frozen"
         />
 
         <!-- sub-tab 导航: 用 segmented 视觉与外层下划线 tab 分级 (见 .cache-subtabs) -->
@@ -214,9 +273,9 @@
           <!-- 市场时段条: 短档此刻的生效语义, 仅响应缓存走交易时段感知 -->
           <SessionBar :session="session" class="cache-session" />
 
-          <!-- 通用缓存模型装不下的两个特例, 避免误读 -->
+          <!-- 通用缓存模型装不下的两个特例, 避免误读; 具体时刻与生效档位以上方时段条为准, 此处不再写死 -->
           <p class="cache-note">
-            特例：集合竞价快照 9:15–9:25 走 60s 档、9:25 定格；龙虎榜盘后发布，18:00 前缓存的是前一交易日数据。特殊工具以工具说明为准。
+            特例：集合竞价快照在竞价期间走短档、竞价结束后定格；龙虎榜盘后发布，发布前缓存的是前一交易日数据。其余特殊工具以工具说明为准。
           </p>
 
           <RespCacheCard
@@ -232,6 +291,8 @@
             :breakdown-error="breakdownLoadError"
             :breakdown-updated-at="breakdownUpdatedAt"
             :now-sec="nowSec"
+            :frozen="cacheFreshness.respFrozen"
+            :trend-caption="cacheTrendCaption"
             :cleanup-loading="cleanupLoading"
             :vacuum-loading="vacuumLoading"
             :clear-loading="clearLoading"
@@ -255,6 +316,8 @@
             :load-error="l1LoadError"
             :rate-series="l1RateSeries"
             :size-series="l1SizeSeries"
+            :frozen="cacheFreshness.l1Frozen"
+            :trend-caption="cacheTrendCaption"
             :reset-loading="resetL1Loading"
             class="tab-card-gap"
             @reset="onResetL1"
@@ -294,16 +357,28 @@ import { marketSession } from '@/utils/market-session'
 import { getStatus as getStatusDirect } from '@/api/status'
 import { errorMessage, isCanceledError } from '@/api/client'
 import { parseHashTab, nextTabKey } from './_shared/hashTab'
-import { deriveGatewaySummary } from './monitor/summary'
+import { deriveCacheFreshness, deriveTrendCaption } from './monitor/cache'
+import {
+  deriveGatewayFreshness,
+  deriveGatewaySummary,
+  type SummaryGroup,
+} from './monitor/summary'
 import { useGatewayRuntime } from '@/composables/useGatewayRuntime'
 import SessionBar from '@/components/SessionBar.vue'
 import UpstreamOverviewPanel from '@/components/runtime/UpstreamOverviewPanel.vue'
 import { type UpstreamRow, type UpstreamStatus } from '@/api/status'
+import {
+  formatSnapshotTime,
+  isSnapshotStale,
+  snapshotAgeText,
+} from '@/components/runtime/upstreamTable'
 import CacheSummaryCard from '@/components/runtime/CacheSummaryCard.vue'
 import RespCacheCard from '@/components/runtime/RespCacheCard.vue'
 import Mootdx2L1Card from '@/components/runtime/Mootdx2L1Card.vue'
 import PipelinePanel from '@/components/runtime/PipelinePanel.vue'
+import { buildPipelines, pipelineBadge } from '@/components/runtime/pipelineLayers'
 import ErrorTrackingPanel from '@/components/runtime/ErrorTrackingPanel.vue'
+import TqProcessesPanel from '@/components/runtime/TqProcessesPanel.vue'
 
 const {
   metrics,
@@ -359,7 +434,8 @@ const session = computed(() => marketSession(new Date(nowSec.value * 1000)))
  */
 const autoRefreshHint = computed(
   () =>
-    `每 ${POLL_INTERVAL_SEC} 秒自动刷新 网关进程 / 并发 / 缓存 / 错误跟踪；`
+    `每 ${POLL_INTERVAL_SEC} 秒自动刷新 网关进程 / TQ策略进程 / 并发 / 缓存 / 错误跟踪；`
+    + '「TQ策略进程」仅在该标签可见时轮询，进入时补采一次。'
     + `「并发」标签另按 ${FAST_POLL_INTERVAL_MS / 1000} 秒快采线程池快照,`
     + '关闭后进入该标签仍会补采一次。'
     + '「上游总览」是手动快照, 请用该标签内的刷新按钮。',
@@ -368,13 +444,23 @@ const autoRefreshHint = computed(
 // ===== 子标签 ↔ URL (?tab=) 双向同步, 参照 OmniView =====
 const route = useRoute()
 const router = useRouter()
-const TAB_KEYS = ['overview', 'gateway', 'pipeline', 'cache', 'errors'] as const
+const TAB_KEYS = ['overview', 'gateway', 'tq-processes', 'pipeline', 'cache', 'errors'] as const
 type MonitorTab = (typeof TAB_KEYS)[number]
 
 // 初始标签从 URL 解析 (支持刷新/分享链接定位), 非法值回退 overview
 const activeTab = ref<MonitorTab>(
   parseHashTab(route.query.tab, TAB_KEYS, 'overview'),
 )
+
+const tqProcesses = ref<InstanceType<typeof TqProcessesPanel> | null>(null)
+const currentLoadError = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.error ?? '' : loadError.value)
+const currentAgeSec = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.ageSec ?? 0 : ageSec.value)
+const currentRefreshLabel = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.refreshLabel ?? '尚未加载' : refreshLabel.value)
+const currentLoading = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.loading ?? false : manualLoading.value)
+async function refreshCurrentTab(): Promise<void> {
+  if (activeTab.value === 'tq-processes') await tqProcesses.value?.refresh()
+  else await load(true)
+}
 
 // 浏览器前进/后退或外部改 query → 同步标签
 watch(
@@ -393,6 +479,7 @@ watch(
 const TAB_TITLES: Record<MonitorTab, string> = {
   overview: '上游总览',
   gateway: '网关进程',
+  'tq-processes': 'TQ策略进程',
   pipeline: '并发',
   cache: '缓存',
   errors: '错误跟踪',
@@ -481,29 +568,64 @@ function onCacheSubKeydown(e: KeyboardEvent): void {
   })
 }
 
-// ---- 上游总览: 独立快照, 不随自动刷新更新 ----
-// gatewayStatus 是自动刷新数据 (供 网关摘要 用), 总览表用自己这份冻结副本,
-// 只在首次进入或手动「刷新」时更新。
+// ---- 上游总览: 自动刷新开启时随网关状态同步, 关闭时冻结 ----
+// gatewayStatus 是自动刷新数据 (供 网关摘要 用)。折中方案: 页头「自动刷新」开启
+// 时总览与它同步 (与「网关进程」标签实时一致); 关闭时冻结在最后一份快照,
+// 只在手动「刷新」时更新。
 const upstreamRows = ref<UpstreamRow[]>([])
-const upstreamSummary = ref(gatewayStatus.value?.summary ?? null)
 const overviewLoading = ref(false)
-// 总览是否已拿到过数据 (首次自动同步后置位, 之后自动刷新不再覆盖)
+// 总览是否已拿到过数据
 const overviewEverLoaded = ref(false)
-// 总览自己的快照时刻 (sec)。与全页 refreshLabel 解耦: 全页每 10s 刷新,
-// 但总览冻结不动, 用全页时戳会显示"刚刚刷新"而误导用户以为总览也更新了。
+// 总览自己的快照时刻 (sec)。与全页 refreshLabel 解耦。
 // L2: 一律取服务端 /api/status 的 timestamp, 不取客户端 nowSec —— 同页
 // 「网关进程」的新鲜度文案用的就是 status.timestamp, 两个时戳必须同源。
 const overviewFetchedAt = ref(0)
-// 提示条只在 overviewEverLoaded 为真时渲染, 此处不再需要 '尚未加载' 兜底 (L1)。
-const overviewLabel = computed(() => `快照于 ${formatHMS(overviewFetchedAt.value * 1000)}`)
+// 手动刷新失败的持久错误态 (成功后清空)。旧码只弹 toast, 消失后页面无任何痕迹。
+const overviewRefreshError = ref<string | null>(null)
 
-// L1: 首拉失败时旧码整条提示条都不渲染 (v-if 要求已加载过), 只剩一张空表配
-// 「暂无匹配的上游」。这里补上说明, 并区分"失败"与"还在路上"。
-const overviewPendingText = computed(() =>
-  loadError.value
-    ? `拉取失败 (${loadError.value})。可点面板内「刷新」单独重试。`
-    : '正在等待首次 /api/status 返回。',
-)
+// 标题旁的快照说明: 「快照于 12:00:00 · 3 分钟前 · 随自动刷新 / 已冻结」
+const overviewSnapshotText = computed(() => {
+  if (!overviewEverLoaded.value) return ''
+  const at = overviewFetchedAt.value
+  const mode = autoRefresh.value ? '随自动刷新' : '已冻结'
+  return `快照于 ${formatSnapshotTime(at, nowSec.value)} · ${snapshotAgeText(at, nowSec.value)} · ${mode}`
+})
+
+interface OverviewAlert {
+  type: 'warning' | 'error'
+  title: string
+  description: string
+}
+
+// 提示条只在需要用户动作时出现: 首拉未成功 / 手动刷新失败 / 冻结且快照过期。
+const overviewAlert = computed<OverviewAlert | null>(() => {
+  if (!overviewEverLoaded.value) {
+    const err = overviewRefreshError.value ?? loadError.value
+    return {
+      type: err ? 'error' : 'warning',
+      title: '上游状态尚未加载',
+      description: err
+        ? `拉取失败 (${err})。可点面板内「刷新」单独重试。`
+        : '正在等待首次 /api/status 返回。',
+    }
+  }
+  const at = overviewFetchedAt.value
+  if (overviewRefreshError.value) {
+    return {
+      type: 'warning',
+      title: `上游状态刷新失败: ${overviewRefreshError.value}`,
+      description: `下表仍是 ${snapshotAgeText(at, nowSec.value)} 的快照, 请稍后点「刷新」重试。`,
+    }
+  }
+  if (!autoRefresh.value && isSnapshotStale(at, nowSec.value)) {
+    return {
+      type: 'warning',
+      title: `快照已过期 (${snapshotAgeText(at, nowSec.value)})`,
+      description: '自动刷新已关闭, 本页数据不会更新。请点「刷新」获取最新状态, 或打开页头自动刷新。',
+    }
+  }
+  return null
+})
 
 // L4: 总览手动刷新自己的 AbortController。不复用主轮询那条 (它由 composable
 // 在 unmount 时 abort), 但同样要在 unmount 时取消在途请求。
@@ -547,8 +669,23 @@ function syncFastPoll(): void {
 // URL 写回不在这里做 (由 selectTab 负责): 否则首屏就会把缺省标签塞进地址栏。
 watch([activeTab, autoRefresh], syncFastPoll, { immediate: true })
 
+// 浏览器切回前台时立即补采: 定时器在后台期间一直跳过, 不补的话最多再等一个
+// 快采周期才刷新, 期间面板仍显示后台前的旧值。
+function onVisibilityChange(): void {
+  if (document.hidden) return
+  if (activeTab.value !== 'pipeline') return
+  void loadComponentMetrics()
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+}
+
 onBeforeUnmount(() => {
   stopFastPoll()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  }
   overviewAc.abort()
 })
 
@@ -556,22 +693,30 @@ onBeforeUnmount(() => {
 function toUpstreamRows(
   upstreams: Record<string, UpstreamStatus> | undefined,
 ): UpstreamRow[] {
-  return Object.entries(upstreams ?? {}).map(([name, info]) => ({ name, ...info }))
+  // name 放在展开之后: 即使后端 info 里带了 name 字段, 也以 map 的 key 为准。
+  return Object.entries(upstreams ?? {}).map(([name, info]) => ({ ...info, name }))
 }
 
-// 首次自动刷新拿到 status 后, 同步一次总览 (仅当总览还没加载过);
-// 之后自动刷新不再覆盖, 保持"不自动刷新"语义。
-// H1: 置位 overviewEverLoaded —— 旧码只在手动 refreshOverview() 里置位, 首次
-// 自动同步填充了总览却不置位, 于是"数据已冻结"提示条在最该出现的首屏反而
-// 不显示; 要等用户手动点一次刷新才冒出来。此处补上, 并记下快照时刻。
-watch(gatewayStatus, (s) => {
-  if (s && overviewEverLoaded.value === false) {
-    upstreamRows.value = toUpstreamRows(s.upstreams)
-    upstreamSummary.value = s.summary
-    overviewFetchedAt.value = s.timestamp
-    overviewEverLoaded.value = true
+// 总览与网关状态的同步规则 (折中方案):
+//  - 首次拿到 status: 无条件同步一次, 并置位 overviewEverLoaded (H1);
+//  - 之后「自动刷新」开启: 随 gatewayStatus 持续同步, 与「网关进程」标签一致;
+//  - 「自动刷新」关闭: 冻结在最后一份快照, 只有手动「刷新」才更新。
+// 快照时刻只增不减: 手动刷新拿到的快照若比自动轮询的新, 不被较旧的轮询结果覆盖。
+function syncOverviewFromStatus(): void {
+  const s = gatewayStatus.value
+  if (!s) return
+  if (overviewEverLoaded.value) {
+    if (!autoRefresh.value) return
+    if (s.timestamp < overviewFetchedAt.value) return
   }
-})
+  upstreamRows.value = toUpstreamRows(s.upstreams)
+  overviewFetchedAt.value = s.timestamp
+  overviewEverLoaded.value = true
+  overviewRefreshError.value = null
+}
+
+// 同时监听 autoRefresh: 冻结后重新打开开关, 应立即追平最新状态, 不必等下一轮轮询。
+watch([gatewayStatus, autoRefresh], syncOverviewFromStatus)
 
 // 手动「刷新」总览: 单独拉一次 status (复用网关 getStatus), 只更新总览副本。
 async function refreshOverview(): Promise<void> {
@@ -582,13 +727,18 @@ async function refreshOverview(): Promise<void> {
   try {
     const data = await getStatusDirect({ signal: overviewAc.signal })
     upstreamRows.value = toUpstreamRows(data.upstreams)
-    upstreamSummary.value = data.summary
     overviewFetchedAt.value = data.timestamp
     overviewEverLoaded.value = true
+    overviewRefreshError.value = null
   } catch (e) {
     // M1: 旧码只有 try/finally, 失败无反馈 + unhandled rejection, 用户误以为刷新成功。
-    // 主动取消 (unmount) 不弹错。
-    if (!isCanceledError(e)) ElMessage.error(errorMessage(e, '上游状态刷新失败'))
+    // 主动取消 (unmount) 不弹错也不写错误态; 其余失败除 toast 外落到持久错误态,
+    // 由 overviewAlert 展示, 直到下一次成功刷新才清除。
+    if (!isCanceledError(e)) {
+      const msg = errorMessage(e, '上游状态刷新失败')
+      overviewRefreshError.value = msg
+      ElMessage.error(msg)
+    }
   } finally {
     overviewLoading.value = false
   }
@@ -598,8 +748,50 @@ async function refreshOverview(): Promise<void> {
 // 派生逻辑抽到 views/monitor/summary.ts (纯函数, 可脱离 plugin-vue 单测)。
 // M3/B1: 旧版这里同时渲染 <RuntimeStrip> (6 格) + gatewaySummary (2 格), 两套
 // 网格、两套断点、两种 tile 样式, 且 PID / 调用数重复出现。现在合成一张网格。
+const freshness = computed(() =>
+  deriveGatewayFreshness({
+    status: gatewayStatus.value,
+    runtime: runtime.value,
+    nowSec: nowSec.value,
+    autoRefresh: autoRefresh.value,
+    statusError: respLoadError.value,
+    runtimeError: runtimeLoadError.value,
+  }),
+)
+
+// 缓存标签的新鲜度: 响应缓存 (status 口径) 与 MooTDX2 L1 (组件指标采样时刻) 分别判定 (H2)
+const cacheFreshness = computed(() =>
+  deriveCacheFreshness({
+    status: gatewayStatus.value,
+    componentSampleAt: componentSampleAt.value,
+    nowSec: nowSec.value,
+    autoRefresh: autoRefresh.value,
+    respLoadError: respLoadError.value,
+    l1LoadError: l1LoadError.value,
+  }),
+)
+
+// M3: 趋势说明随自动刷新开关变化, 两张缓存卡共用同一文案
+const cacheTrendCaption = computed(() => deriveTrendCaption(autoRefresh.value))
+
+// 状态通道失败 / 超期未更新时, 上游健康两格去色并标「已冻结」(F1/F2)
 const gatewaySummary = computed(() =>
-  deriveGatewaySummary(gatewayStatus.value, runtime.value),
+  deriveGatewaySummary(gatewayStatus.value, runtime.value, {
+    statusFrozen: freshness.value.statusFrozen,
+  }),
+)
+
+// L1: 按 SummaryItem.group 拆成两组, 小标题与格数都由数据派生, 不写死「6 格」
+const METRIC_GROUP_TITLES: Record<SummaryGroup, string> = {
+  health: '上游健康',
+  runtime: '运行态',
+}
+const metricGroups = computed(() =>
+  (Object.keys(METRIC_GROUP_TITLES) as SummaryGroup[]).map((key) => ({
+    key,
+    title: METRIC_GROUP_TITLES[key],
+    items: gatewaySummary.value.filter((s) => s.group === key),
+  })),
 )
 
 /** 秒级时间戳 → 「HH:MM:SS」, 空值回退占位。 */
@@ -608,35 +800,39 @@ function freshAt(tsSec: number | null | undefined): string {
 }
 
 /**
- * B3: 两个标签的数据新鲜度各自标注。上游总览有独立的「快照于」提示条,
- * 网关进程此前只有页头一个全页 refreshLabel —— 它只跟踪 /api/status, 运行态
- * 通道失败或滞后时看不出来, 所以这里分别列出两个来源自己的时刻。
+ * B3/L2: 数据时刻与刷新节奏分两行。第一行说两个来源各自的快照时刻 (/api/status
+ * 与 /api/runtime 是两条独立通道, 页头 refreshLabel 只跟踪前者); 第二行说节奏。
  */
-const gatewayFreshText = computed(() => {
-  const statusAt = freshAt(gatewayStatus.value?.timestamp)
-  const runtimeAt = freshAt(runtime.value?.timestamp)
-  const cadence = autoRefresh.value
-    ? `每 ${POLL_INTERVAL_SEC} 秒自动刷新`
-    : '自动刷新已关闭, 数据不会自行更新'
-  return `上游健康取自 ${statusAt} · 运行态取自 ${runtimeAt} · ${cadence}。`
-    + '「上游总览」是手动快照, 需在该标签内单独点「刷新」。'
-})
+const gatewayFreshText = computed(
+  () =>
+    `上游健康取自 ${freshAt(gatewayStatus.value?.timestamp)} · `
+    + `运行态取自 ${freshAt(runtime.value?.timestamp)}。`,
+)
 
-/** 运行态失败提示的补充说明: 明确下面 6 格是旧数据还是从没读到过。 */
+const gatewayCadenceText = computed(() =>
+  autoRefresh.value
+    ? `每 ${POLL_INTERVAL_SEC} 秒自动刷新。`
+    : '自动刷新已关闭, 数据不会自行更新。',
+)
+
+/** 状态通道失败提示的补充: 说清「上游健康」是旧值还是从未读到。 */
+const statusFrozenText = computed(() =>
+  gatewayStatus.value
+    ? `「${METRIC_GROUP_TITLES.health}」已冻结于 ${freshAt(gatewayStatus.value.timestamp)}, 是上一次成功读取的值, 不是实时数据; 在此之前不要据此判断上游是否健康。`
+    : `「${METRIC_GROUP_TITLES.health}」从未成功加载, 显示「未加载」/「—」。`,
+)
+
+/** 运行态失败提示的补充: 说清是旧数据还是从没读到过, 格数不写死。 */
 const runtimeFrozenText = computed(() =>
   runtime.value
-    ? `下方 6 格运行态指标已冻结于 ${freshAt(runtime.value.timestamp)}, 是上一次成功读取的值, 不是实时数据。`
-    : '下方运行态指标从未成功加载, 一律显示「—」(与「读到 0」区分)。',
+    ? `「${METRIC_GROUP_TITLES.runtime}」已冻结于 ${freshAt(runtime.value.timestamp)}, 是上一次成功读取的值, 不是实时数据。`
+    : `「${METRIC_GROUP_TITLES.runtime}」从未成功加载, 一律显示「—」(与「读到 0」区分)。`,
 )
 
 /**
- * L9/F10: 「并发」标签徽标 = 各层 queued + waiters 之和, 与 PipelinePanel 里每张卡
- * summary 的口径逐项对齐:
- *   MooTDX2   = thread_pool.queued + reader_gate.waiters  (闸门无队列, 只有等待者)
- *   TDX 量化  = thread_pool.queued                        (策略池/DLL 闸门不上报排队)
- *   THSDK     = worker_pool.waiters                       (积压在限频锁上, executor 队列恒空)
- * 徽标只给总数, 悬停用 title 拆开排队/等待 —— 两者是不同的请求, 合成一个数后
- * 和面板里任何单个数字都对不上。
+ * 「并发」标签徽标 = buildPipelines 结果经 pipelineBadge 汇总 (排队 + 等待 + 告警数),
+ * 与 PipelinePanel 每张卡 summary 同源。悬停 title 拆开排队/等待 —— 两者是不同的请求。
+ * THSDK 的 executor 排队不可信 (queued=null) 不计入; 熔断/限频冷却等告警态单独显示「!」。
  */
 /** M2: 并发标签只关心三个组件指标源的失败 (不含缓存/运行态), 汇总后传给面板。 */
 const pipelineLoadError = computed(() =>
@@ -645,21 +841,31 @@ const pipelineLoadError = computed(() =>
     .join('；'),
 )
 
-const queuedCount = computed(() => {
-  // F2: 停用上游的指标会冻结在最后一次成功值, 不能继续计入徽标。
+// 徽标直接复用面板同一套 buildPipelines, 口径只剩 pipelineLayers.ts 一处。
+// 停用上游 (F2) 由 buildPipelines 输出空层, 不会再把冻结值计入。
+const pipelines = computed(() => {
   const ups = gatewayStatus.value?.upstreams
-  return (ups?.mootdx2?.enabled === false ? 0 : metrics.value?.thread_pool?.queued ?? 0)
-    + (ups?.tdx_quant?.enabled === false ? 0 : tdxQuantMetrics.value?.thread_pool?.queued ?? 0)
-    + (ups?.thsdk?.enabled === false ? 0 : thsdkMetrics.value?.worker_pool?.queued ?? 0)
+  return buildPipelines({
+    mootdx: metrics.value,
+    tdxQuant: tdxQuantMetrics.value,
+    thsdk: thsdkMetrics.value,
+    mootdxEnabled: ups?.mootdx2?.enabled,
+    tdxQuantEnabled: ups?.tdx_quant?.enabled,
+    thsdkEnabled: ups?.thsdk?.enabled,
+  })
 })
 
-const waiterCount = computed(() => {
-  const ups = gatewayStatus.value?.upstreams
-  return (ups?.mootdx2?.enabled === false ? 0 : metrics.value?.reader_gate?.waiters ?? 0)
-    + (ups?.thsdk?.enabled === false ? 0 : thsdkMetrics.value?.worker_pool?.waiters ?? 0)
+const badge = computed(() => pipelineBadge(pipelines.value))
+const backlogTotal = computed(() => badge.value.queued + badge.value.waiters)
+const badgeVisible = computed(() => backlogTotal.value > 0 || badge.value.alerts > 0)
+// 有积压显示数字; 仅有告警态 (熔断/限频冷却/排空/指标未加载) 显示「!」
+const badgeText = computed(() => (backlogTotal.value > 0 ? String(backlogTotal.value) : '!'))
+const badgeTitle = computed(() => {
+  const { queued, waiters, alerts } = badge.value
+  const parts = [`排队 ${queued}`, `等待 ${waiters}`]
+  if (alerts > 0) parts.push(`${alerts} 个组件告警`)
+  return parts.join(' · ')
 })
-
-const totalQueued = computed(() => queuedCount.value + waiterCount.value)
 </script>
 
 <style scoped>
@@ -681,21 +887,43 @@ const totalQueued = computed(() => queuedCount.value + waiterCount.value)
 /* 网关进程指标网格: 8 格固定 4 列 (两行), 断点逐级降列。
    不用 repeat(auto-fit, …) —— auto-fit 会折叠空轨道, 上游健康 2 格与运行态
    6 格的 tile 数不同, 每行实际列宽会错位, 两区无法对齐成同一张表。 */
-.metric-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+.metric-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
+.metric-group-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-text-color-secondary);
+}
+
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+/* dl/dt/dd 语义: 重置 UA 默认的 dd 缩进。状态只用色点 + 左侧 3px 色条表达,
+   文字保持正文色 (与 .pipeline-note.is-warn 同一范式, 满足对比度)。 */
 .metric-tile {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
   padding: 12px 14px;
   border: 1px solid var(--el-border-color-lighter);
+  border-left-width: 3px;
   border-radius: 8px;
   background: var(--el-fill-color-blank);
 }
+
+.metric-tile.is-good { border-left-color: var(--el-color-success); }
+.metric-tile.is-warn { border-left-color: var(--el-color-warning); }
+.metric-tile.is-bad { border-left-color: var(--el-color-danger); }
 
 .metric-tile-label {
   font-size: 11px;
@@ -707,9 +935,19 @@ const totalQueued = computed(() => queuedCount.value + waiterCount.value)
   display: inline-flex;
   align-items: baseline;
   gap: 7px;
+  margin: 0;
   font-size: 15px;
   font-weight: 600;
+  color: var(--el-text-color-primary);
   font-variant-numeric: tabular-nums;
+  /* 长文案 (「全部 7 个上游已禁用」「3 个未知 (启动中)」) 允许换行, 不撑破格子 */
+  overflow-wrap: anywhere;
+}
+
+.metric-tile-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
 }
 
 .metric-tile-unit {
@@ -739,31 +977,8 @@ const totalQueued = computed(() => queuedCount.value + waiterCount.value)
 /* 「未加载 / 未配置上游」: 不带判断的中性灰, 不能伪装成健康绿点 */
 .dot-neutral { background: var(--el-text-color-placeholder); }
 
-.tone-good { color: var(--el-color-success); }
-.tone-warn { color: var(--el-color-warning); }
-.tone-bad { color: var(--el-color-danger); }
-.tone-busy { color: var(--el-color-primary); }
-
 .gateway-alert {
   margin-bottom: 12px;
-}
-
-@media (max-width: 1200px) {
-  .metric-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 860px) {
-  .metric-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 560px) {
-  .metric-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 /* 缓存子标签: 与外层 .cfg-subtabs (下划线 tab) 明确分级 —— 用分段控件

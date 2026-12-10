@@ -112,6 +112,10 @@ const props = defineProps<{
   metrics: UpstreamMetrics | null
   /** 自动刷新是否开启 (页头开关)。关闭时 card-meta 不显示轮询周期。 */
   autoRefresh: boolean
+  /** H2: 响应缓存数据是冻结的旧值: 状态 / 命中率去判断色并标「已冻结」。 */
+  respFrozen?: boolean
+  /** H2: MooTDX2 L1 数据是冻结的旧值, 同上。 */
+  l1Frozen?: boolean
 }>()
 
 // ============ 响应缓存派生 ============
@@ -123,19 +127,22 @@ const cardMetaText = computed(() => {
   return props.autoRefresh ? `每 ${POLL_INTERVAL_SEC}s 自动刷新` : '手动刷新模式'
 })
 
+// H2: 冻结的旧值不再给判断色, 状态文字补「已冻结」。
 const respStatusText = computed(() => {
   const c = props.respCache
   if (c == null) return '未知'
-  return c.enabled ? '启用' : '停用'
+  const base = c.enabled ? '启用' : '停用'
+  return props.respFrozen ? `${base} · 已冻结` : base
 })
 const respStatusDotClass = computed(() => {
   const c = props.respCache
-  if (c == null) return 'status-unknown'
+  if (c == null || props.respFrozen) return 'status-unknown'
   return c.enabled ? 'status-online' : 'status-disabled'
 })
 const respStatusValueClass = computed(() => {
   const c = props.respCache
   if (c == null) return 'unknown'
+  if (props.respFrozen) return 'frozen'
   return c.enabled ? 'on' : 'off'
 })
 
@@ -183,16 +190,18 @@ const dailyL1 = computed<L1CacheStats | null>(
 const l1StatusText = computed(() => {
   const l1 = dailyL1.value
   if (l1 == null) return '未知'
-  return l1.enabled ? '启用' : '停用'
+  const base = l1.enabled ? '启用' : '停用'
+  return props.l1Frozen ? `${base} · 已冻结` : base
 })
 const l1StatusDotClass = computed(() => {
   const l1 = dailyL1.value
-  if (l1 == null) return 'status-unknown'
+  if (l1 == null || props.l1Frozen) return 'status-unknown'
   return l1.enabled ? 'status-online' : 'status-disabled'
 })
 const l1StatusValueClass = computed(() => {
   const l1 = dailyL1.value
   if (l1 == null) return 'unknown'
+  if (props.l1Frozen) return 'frozen'
   return l1.enabled ? 'on' : 'off'
 })
 
@@ -292,35 +301,50 @@ const l1ScanSizeText = computed<string>(() => {
 }
 
 .m-label {
-  color: var(--el-text-color-secondary);
+  /* 12px 下 secondary(#909399) 对比度不足, 提到 regular */
+  color: var(--el-text-color-regular);
 }
 
+/* 文字一律正文色: success/warning 绿橙字在白底仅约 2.3:1, 不达 AA。
+   判断由 .rate-tier 的色点 + 文字徽标表达, 色盲/灰度下仍可读。 */
 .m-value {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-primary);
 }
 
-.m-value.rate-good { color: var(--el-color-success); }
-.m-value.rate-mid { color: var(--el-color-warning); }
-.m-value.rate-low { color: var(--el-color-danger); }
-
-.strip-state.on { color: var(--el-color-success); font-weight: 600; }
-.strip-state.off { color: var(--el-text-color-secondary); }
-.strip-state.unknown { color: var(--el-text-color-placeholder); }
+.strip-state.on { color: var(--el-text-color-primary); font-weight: 600; }
+.strip-state.off,
+.strip-state.unknown,
+.strip-state.frozen { color: var(--el-text-color-regular); }
 
 .rate-tier {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   font-weight: 600;
   padding: 0 6px;
   border-radius: 999px;
-  border: 1px solid currentColor;
+  border: 1px solid var(--el-border-color);
+  color: var(--el-text-color-primary);
   line-height: 1.4;
 }
 
-.rate-tier.tier-good { color: var(--el-color-success); }
-.rate-tier.tier-mid  { color: var(--el-color-warning); }
-.rate-tier.tier-low  { color: var(--el-color-danger); }
+.rate-tier::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-text-color-placeholder);
+}
+
+.rate-tier.tier-good { border-color: var(--el-color-success); }
+.rate-tier.tier-good::before { background: var(--el-color-success); }
+.rate-tier.tier-mid { border-color: var(--el-color-warning); }
+.rate-tier.tier-mid::before { background: var(--el-color-warning); }
+.rate-tier.tier-low { border-color: var(--el-color-danger); }
+.rate-tier.tier-low::before { background: var(--el-color-danger); }
 
 .strip-note {
   margin: 10px 2px 0;

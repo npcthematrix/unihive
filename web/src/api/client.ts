@@ -184,6 +184,20 @@ export function gatewayUnavailableMessage(error: unknown): string | null {
   return null
 }
 
+/**
+ * 拆出后端的 {error, message} 错误体。
+ *
+ * ``error`` 是机器可读的枚举 (strategy_already_running 之类), 不该直接给
+ * 用户看; 需要展示时由调用方按枚举翻译, ``message`` 只作兜底。
+ */
+export function errorPayload(error: unknown): { code: string; message: string } {
+  if (!axios.isAxiosError(error)) return { code: '', message: '' }
+  const data = error.response?.data as
+    | { error?: string; detail?: string; message?: string }
+    | undefined
+  return { code: data?.error ?? '', message: data?.message || data?.detail || '' }
+}
+
 /** 从后端错误体提取可展示消息 (后端统一 {error} / {detail} / {message})。 */
 export function errorMessage(error: unknown, fallback = '请求失败'): string {
   if (axios.isAxiosError(error)) {

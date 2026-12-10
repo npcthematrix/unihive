@@ -222,6 +222,7 @@ async function onSave(): Promise<void> {
         : '该上游当前停用: 仅持久化, 下次启用时按新配置建连。'),
       '上游连接块变更强确认',
       {
+        customClass: 'cfg-confirm-box',
         confirmButtonText: '确认保存并重连',
         cancelButtonText: '取消',
         type: 'warning',

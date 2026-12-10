@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import ipaddress
 import json
 import logging
 import os
 import re
 import socket
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,11 +26,13 @@ import httpx
 import yaml
 from cachetools import TTLCache
 
+from ..core.cfquant_catalog import CATALOG_SOURCE_FILE as _CFQUANT_CATALOG_SOURCE
 from ..core.config_merge import apply_config_overlays
 from ..storage.config_store import (
     RevisionConflict as _StoreRevisionConflict,
     validate_path as _validate_overlay_path,
 )
+from ..api.omni_client import BoardDbNotReadyError, MCP_VALID_BOARD_TYPES
 from ..api.upstream_client import UpstreamStatus
 
 logger = logging.getLogger(__name__)
@@ -131,8 +135,8 @@ def set_upstream_registry(registry: dict[str, object]) -> None:
     """注入 gateway 的 upstreams dict。
 
     必须传**同一引用**而非拷贝: 热开关 (set_upstream_enabled) 通过
-    pop/新 client 赋值实时改这个 dict, MCP Browser / metrics / 状态叠加
-    都经 _get_upstream_client 解析, 快照拷贝会在禁用→重新启用后仍指向
+    pop/新 client 赋值实时改这个 dict, metrics / 状态叠加都经
+    _get_upstream_client 解析, 快照拷贝会在禁用→重新启用后仍指向
     已 stop 的旧 client (对比 proxy_api 也是别名化 live dict)。
     """
     global _upstream_registry
@@ -1028,6 +1032,23 @@ def _do_probe(upstream_type: str, base_url: str, cfg: dict) -> dict:
         except Exception as e:
             result["status"] = "offline"
             result["last_error"] = str(e)[:_PROBE_ERROR_MAX_CHARS]
+    elif upstream_type == "cfquant" and base_url:
+        # CFQuant: /api/health 是公开端点, 不消耗账号权限。
+        health_url = base_url.rstrip("/") + "/api/health"
+        try:
+            t0 = time.monotonic()
+            resp = httpx.get(health_url, timeout=_PROBE_TIMEOUT)
+            result["latency_ms"] = round((time.monotonic() - t0) * 1000)
+            if resp.status_code < 400:
+                result["status"] = "online"
+            else:
+                result["status"] = "degraded"
+        except httpx.TimeoutException:
+            result["status"] = "offline"
+            result["last_error"] = f"连接超时 ({_PROBE_TIMEOUT.connect}s connect)"
+        except Exception as e:
+            result["status"] = "offline"
+            result["last_error"] = str(e)[:_PROBE_ERROR_MAX_CHARS]
     else:
         # 走到这里 enabled 必为 True (禁用已在函数开头早退)。
         result["status"] = "configured"
@@ -1264,17 +1285,43 @@ def get_health() -> dict:
 # OMNI Board Sync API
 # ---------------------------------------------------------------------------
 
+_BOARD_DB_HINT = "板块库未初始化或不可读, 请先在「同步管理」执行一次同步"
+
+
+def _board_db_error_message(exc: Exception) -> str:
+    """板块库异常 → 控制台可读提示。
+
+    锁冲突是暂时的 (同步正在写), 不能劝用户去同步; 其余 (缺库/表缺失/
+    损坏) 统一引导执行一次同步。
+    """
+    if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+        return "板块库正被同步任务占用, 请稍后重试"
+    return _BOARD_DB_HINT
+
 
 def get_omni_stats() -> dict[str, Any]:
     """Get stats + recent logs."""
     omni = _omni()
     if omni is None:
         return {"status": "failed", "message": "OMNI 客户端未初始化", "stats": [], "recent_logs": []}
+    try:
+        stats = omni.get_stats()
+        logs = omni.get_recent_logs(limit=10)
+    except (BoardDbNotReadyError, sqlite3.OperationalError) as e:
+        # 缺库/表缺失/被锁 → 业务失败而非 500: 控制台首屏要能提示「请先同步」,
+        # 而不是一句 axios 的 "Request failed with status code 500"。
+        logger.warning(f"OMNI 板块库读取失败: {e}")
+        return {
+            "status": "failed",
+            "message": _board_db_error_message(e),
+            "stats": [],
+            "recent_logs": [],
+        }
     return {
         # 与 sync 接口词表统一（success/failed）；前端类型按此声明。
         "status": "success",
-        "stats": omni.get_stats(),
-        "recent_logs": omni.get_recent_logs(limit=10),
+        "stats": stats,
+        "recent_logs": logs,
     }
 
 
@@ -1289,15 +1336,35 @@ def query_omni_sectors(
     omni = _omni()
     if omni is None:
         return {"status": "failed", "message": "OMNI 客户端未初始化", "sectors": [], "total": 0, "total_count": 0}
-    return omni.query_sectors(source, board_type, keyword, page, page_size)
+    try:
+        return omni.query_sectors(source, board_type, keyword, page, page_size)
+    except (BoardDbNotReadyError, sqlite3.OperationalError) as e:
+        logger.warning(f"OMNI 板块查询失败: {e}")
+        return {
+            "status": "failed",
+            "message": _board_db_error_message(e),
+            "sectors": [],
+            "total": 0,
+            "total_count": 0,
+            "page": page,
+            "page_size": page_size,
+        }
 
 
 async def run_omni_sync(source: str = "all", board_type: str = "all") -> dict[str, Any]:
-    """Trigger sync with source whitelist validation."""
+    """Trigger sync with source / board_type whitelist validation."""
     # Source whitelist (business boundary)
     allowed_sources = {"all", "fuyao", "TDX", "tdxquant", "tqquant"}
     if source not in allowed_sources:
         return {"status": "failed", "message": f"不支持的数据源: {source}", "record_count": 0}
+    # board_type 白名单与 MCP 工具共用一套取值: 任意字符串透传到 board_sync
+    # 只会得到 "No sectors synced" 这类含义不清的失败。
+    if board_type not in ("all", *MCP_VALID_BOARD_TYPES):
+        return {
+            "status": "failed",
+            "message": f"不支持的板块类型: {board_type}",
+            "record_count": 0,
+        }
 
     omni = _omni()
     if omni is None:
@@ -1336,6 +1403,9 @@ def get_omni_sector_stocks(
         )
     except ValueError as e:
         return {"status": "failed", "message": str(e)}
+    except (BoardDbNotReadyError, sqlite3.OperationalError) as e:
+        logger.warning(f"OMNI 成分股查询失败: {e}")
+        return {"status": "failed", "message": _board_db_error_message(e)}
 
     if result is None:
         return {"status": "failed", "message": f"未找到板块: code={code} source={source}"}
@@ -1633,128 +1703,6 @@ async def config_pool_update_api(req: "Request") -> "JSONResponse":
 
 
 # ---------------------------------------------------------------------------
-# MCP 浏览器 —— 原样展示 "本身即 MCP server" 的上游的 tools/list
-# ---------------------------------------------------------------------------
-# 这里刻意不做任何归一化: 不重命名、不平铺 params、不套 model_dump()。
-# 旧链路曾有 gateway_server._mcp_tools_api (把工具压成 {name, description,
-# source, params}) 供 "网关聚合视图" 使用, 已随 MCP 浏览器专题删除。
-# 控制台 MCP 浏览器要展示的就是上游到底发了什么。
-
-
-def get_mcp_browser_upstreams() -> dict:
-    """列出 "自身即 MCP server" 的已注册上游。
-
-    判据是 client 上有没有 list_tools_raw() —— 这比查配置 type 更可靠:
-    mootdx2 / tdx_quant / thsdk / omni 的 list_tools() 是返回 [] 的桩或
-    硬编码列表, 它们没有这个方法, 自然被排除。
-    """
-    upstreams: list[dict] = []
-    for name, client in _upstream_registry.items():
-        if not callable(getattr(client, "list_tools_raw", None)):
-            continue
-        status = getattr(client, "status", None)
-        upstreams.append({
-            "name": name,
-            "type": type(client).__name__,
-            # UpstreamStatus 是普通 Enum (非 str-Enum), 直接塞进 JSONResponse
-            # 会 TypeError → 500, 必须取 .value。
-            "status": getattr(status, "value", str(status)) if status is not None else "unknown",
-            "available": bool(getattr(client, "is_available", False)),
-        })
-    upstreams.sort(key=lambda u: u["name"])
-    return {"timestamp": int(time.time()), "upstreams": upstreams}
-
-
-async def fetch_upstream_raw_tools(upstream: str) -> tuple[int, dict]:
-    """拉取某个上游的原始 tools/list, 返回 (http_status, body)。
-
-    状态码:
-      200: 拉取成功 (含 "上游合法地返回 0 个工具" —— 见 ok 字段)
-      400: 上游已注册但不是 MCP server
-      404: 上游名未在 registry 注册
-      502: 上游请求失败 (连不上 / 超时 / HTTP 错误 / JSON-RPC 错误 / 响应畸形)
-    """
-    client = _get_upstream_client(upstream)
-    if client is None:
-        return 404, {
-            "error": f"upstream '{upstream}' not registered",
-            "upstream": upstream,
-        }
-
-    fetch = getattr(client, "list_tools_raw", None)
-    if not callable(fetch):
-        # 注意: 同类情形下 upstream_metrics_api 用的是 501。这里刻意选 400 ——
-        # 语义是 "这个请求对这类资源不适用", 与 "网关不支持该功能" 不同。
-        # 统一之前请先想清楚, 别顺手改成 501。
-        return 400, {
-            "error": f"upstream '{upstream}' is not an MCP server",
-            "upstream": upstream,
-        }
-
-    result = await fetch()
-    if not result.ok:
-        return 502, {
-            "error": f"上游请求失败: {result.error}",
-            "errorKind": result.error_kind,
-            "upstream": upstream,
-        }
-
-    return 200, {
-        "upstream": upstream,
-        "timestamp": int(time.time()),
-        "ok": True,
-        "error": None,
-        "errorKind": None,
-        "pages": result.pages,
-        "truncated": result.truncated,
-        "truncatedReason": result.truncated_reason,
-        "count": len(result.tools),
-        "bytes": result.total_bytes,
-        # 原样透传, 一个字段都不动。
-        "tools": result.tools,
-    }
-
-
-async def mcp_browser_upstreams_api(req: "Request") -> "JSONResponse":
-    """GET /api/mcp-browser/upstreams"""
-    from starlette.responses import JSONResponse
-
-    return JSONResponse(get_mcp_browser_upstreams())
-
-
-async def mcp_browser_tools_api(req: "Request") -> "JSONResponse":
-    """GET /api/mcp-browser/<upstream>/tools —— 原始 tools/list, 原样返回。
-
-    上游失败刻意返回 502 而不是 200+ok:false: 前端 axios 实例
-    (web/src/api/client.ts) 只对 5xx 自动重试一次, 且 errorMessage() 已经会
-    从 body 里取 .error 渲染。这样白捡一次瞬时容错与正确的错误呈现, 前端零
-    新增管道。代价是硬失败要等约 2× 上游超时才浮出来 —— 对本地控制台可接受。
-    想 "简化" 成 200 之前请先读这段。
-    """
-    from starlette.responses import JSONResponse
-
-    upstream = req.path_params["upstream"]
-    status_code, body = await fetch_upstream_raw_tools(upstream)
-    return JSONResponse(body, status_code=status_code)
-
-
-def build_mcp_browser_routes() -> list:
-    """控制台 MCP 浏览器的 /api/* 路由 (挂载进 gateway_server)。
-
-    路径参数必须用 {upstream}。Starlette 1.6 不认 <upstream> 那种语法 ——
-    它不报错, 只是编译出 params={} 于是永远匹配不上 (实测)。仓库里
-    build_omni_routes 的 "/api/upstreams/<name>/metrics" 就是这么一条
-    死路由, 靠 gateway_server 里 {name} 的那条才真正工作。
-    """
-    from starlette.routing import Route
-
-    return [
-        Route("/api/mcp-browser/upstreams", mcp_browser_upstreams_api),
-        Route("/api/mcp-browser/{upstream}/tools", mcp_browser_tools_api),
-    ]
-
-
-# ---------------------------------------------------------------------------
 # 上游启用/禁用热开关 HTTP 层 (2026-09-18)
 # ---------------------------------------------------------------------------
 
@@ -2008,7 +1956,7 @@ def _entity_edit_error_response(exc: Exception) -> "JSONResponse":
     from starlette.responses import JSONResponse
 
     from ..core.config_lint import LintRejected
-    from ..core.entity_edit import DangerousConfirmationRequired
+    from ..core.entity_edit import DangerousConfirmationRequired, ToolNameConflict
 
     if isinstance(exc, DangerousConfirmationRequired):
         return JSONResponse(
@@ -2042,6 +1990,15 @@ def _entity_edit_error_response(exc: Exception) -> "JSONResponse":
                 "message": str(exc),
                 "expected": exc.expected,
                 "actual": exc.actual,
+            },
+            status_code=409,
+        )
+    if isinstance(exc, ToolNameConflict):
+        return JSONResponse(
+            {
+                "error": "tool_name_conflict",
+                "message": str(exc),
+                "conflicts": list(exc.conflicts),
             },
             status_code=409,
         )
@@ -2378,6 +2335,703 @@ async def config_upgrade_backup_api(req: "Request") -> "JSONResponse":
     )
 
 
+def _cfquant_entry_payload(
+    entry,
+    row: dict | None,
+    published: set[str],
+    blocked_reason: str | None = None,
+) -> dict:
+    """目录条目 → 控制台响应 (含已配置/已发布/可发布状态)。"""
+    return {
+        "id": entry.id,
+        "tool_name": entry.tool_name,
+        "method": entry.method,
+        "path": entry.path,
+        "description": entry.description,
+        "group": entry.group,
+        "scope": entry.scope,
+        "dangerous": entry.dangerous,
+        "account_scoped": entry.account_scoped,
+        "account_type": entry.account_type,
+        "payload_passthrough": entry.payload_passthrough,
+        "params": [
+            {
+                "name": p.name,
+                "type": p.type,
+                "required": p.required,
+                "description": p.description,
+                "placement": p.placement,
+            }
+            for p in entry.params
+        ],
+        "configured": bool(
+            row is not None
+            and row.get("source_file") == _CFQUANT_CATALOG_SOURCE
+        ),
+        "published": entry.tool_name in published,
+        "publish_mode": (row or {}).get("publish_mode"),
+        # 当前 Key 权限 / 绑定账户类型下的可发布性 (None = 可发布)。
+        "publishable": blocked_reason is None,
+        "blocked_reason": blocked_reason,
+    }
+
+
+async def _cfquant_key_capabilities() -> dict:
+    """读当前 Key 的授权域; 失败返回空字典 (前端按未知处理)。"""
+    client = _get_upstream_client("cfquant")
+    if client is None or not hasattr(client, "capabilities"):
+        return {}
+    try:
+        caps = await client.capabilities()
+    except Exception:  # noqa: BLE001 - 探测失败不影响目录读取
+        logger.warning("cfquant catalog: capabilities probe failed", exc_info=True)
+        return {}
+    return caps or {}
+
+
+async def config_cfquant_catalog_api(req: "Request") -> "JSONResponse":
+    """GET /api/config/cfquant/catalog — CFQuant API 目录 + 发布状态。
+
+    yaml 逃生模式下仍返回目录 (只读), 由前端禁用发布按钮。
+    每个条目带 ``publishable`` / ``blocked_reason``: 由当前 API Key 的授权域
+    (query/trade/admin) 与上游绑定的账户类型算出, 与发布接口的校验同源。
+    """
+    from starlette.responses import JSONResponse
+
+    from ..core.cfquant_catalog import CATALOG, UPSTREAM_NAME, blocked_reason
+
+    if not _db_mode or _config_store is None:
+        entries = [
+            _cfquant_entry_payload(entry, None, set()) for entry in CATALOG
+        ]
+        return JSONResponse({"source": "yaml", "entries": entries})
+
+    try:
+        bundle, revision = await _config_store.read_bundle()
+    except Exception:  # noqa: BLE001 - 不外泄堆栈
+        logger.exception("cfquant catalog: read_bundle failed")
+        return JSONResponse({"error": "catalog_load_failed"}, status_code=500)
+
+    rows = {row["name"]: row for row in bundle.get("tools") or []}
+    server = _gateway_server
+    published = set(getattr(server, "_published_tools", set()) or set())
+    upstream_row = next(
+        (
+            row
+            for row in bundle.get("upstreams") or []
+            if row.get("name") == UPSTREAM_NAME
+        ),
+        None,
+    )
+    live_cfg = {}
+    if server is not None:
+        live_cfg = (
+            (getattr(server, "config", {}) or {}).get("upstreams") or {}
+        ).get(UPSTREAM_NAME) or {}
+    client = _get_upstream_client(UPSTREAM_NAME)
+    account_bound = all(
+        live_cfg.get(key)
+        for key in ("account_id", "account_type", "bridge_id")
+    )
+    caps = await _cfquant_key_capabilities()
+    account_type = str(live_cfg.get("account_type") or "").strip().upper() or None
+    scoped_access = caps.get("scoped_access")
+    permissions = caps.get("permissions")
+    return JSONResponse(
+        {
+            "source": "db",
+            "revision": revision,
+            "upstream": {
+                "name": UPSTREAM_NAME,
+                "enabled": bool((upstream_row or {}).get("enabled", False)),
+                "connected": bool(
+                    client is not None
+                    and getattr(client, "is_available", False)
+                ),
+                "account_bound": account_bound,
+                "account_type": account_type,
+                # None = 管理员 Key 或探测失败; True = 受限 Key。
+                "scoped_access": scoped_access,
+                "permissions": permissions,
+            },
+            "entries": [
+                _cfquant_entry_payload(
+                    entry,
+                    rows.get(entry.tool_name),
+                    published,
+                    blocked_reason(
+                        entry,
+                        scoped_access=scoped_access,
+                        permissions=permissions,
+                        account_type=account_type,
+                    ),
+                )
+                for entry in CATALOG
+            ],
+        }
+    )
+
+
+async def config_cfquant_publish_api(req: "Request") -> "JSONResponse":
+    """POST /api/config/cfquant/publish — 把选中目录条目发布为 MCP 工具。
+
+    body: ``{"ids": [目录 id...], "confirm_dangerous"?: bool,
+    "revision"?: int}``
+
+    状态码: 200 成功; 400 参数/未知 id/危险项未确认/上游缺失;
+    409 工具名冲突或 revision 过期; 422 lint 拒绝; 503 非 db 模式。
+    """
+    from starlette.responses import JSONResponse
+
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not ids:
+        return JSONResponse(
+            {"error": "ids must be a non-empty array of catalog ids"},
+            status_code=400,
+        )
+    revision, error_response = _parse_revision(body)
+    if error_response is not None:
+        return error_response
+    if not _db_mode or _config_store is None:
+        return JSONResponse(
+            {"error": "config_store_unavailable (UNIHIVE_CONFIG_SOURCE=yaml)"},
+            status_code=503,
+        )
+    server = _gateway_server
+    if server is None:
+        return JSONResponse(
+            {"error": "gateway runtime not available (stdio mode)"},
+            status_code=503,
+        )
+
+    try:
+        result = await server.publish_cfquant_tools(
+            ids,
+            confirm_dangerous=bool(body.get("confirm_dangerous")),
+            expected_revision=revision,
+        )
+    except Exception as e:  # noqa: BLE001 - 统一映射见 _entity_edit_error_response
+        return _entity_edit_error_response(e)
+    return JSONResponse(result)
+
+
+# ---------------------------------------------------------------------------
+# TDX 交易策略管理 (本地策略进程的启停与日志)
+# ---------------------------------------------------------------------------
+
+
+def _strategy_error_response(exc: BaseException):
+    """策略操作异常 → HTTP 状态码契约 (与实体编辑同风格)。"""
+    from starlette.responses import JSONResponse
+
+    from ..core.entity_edit import DangerousConfirmationRequired
+    from ..core.strategy_registry import StrategyAlreadyRegistered, StrategyRegistrationError
+    from ..core.strategy_supervisor import (
+        StrategyAlreadyRunning,
+        StrategyRecoveryBlocked,
+        StrategyNotFound,
+        StrategyNotRunning,
+        StrategyStopping,
+    )
+
+    if isinstance(exc, StrategyAlreadyRegistered):
+        return JSONResponse(
+            {"error": "strategy_already_registered", "message": "策略已登记，请刷新列表"},
+            status_code=409,
+        )
+    if isinstance(exc, StrategyRegistrationError):
+        return JSONResponse(
+            {"error": "strategy_registration_invalid", "message": str(exc)},
+            status_code=400,
+        )
+    if isinstance(exc, StrategyNotFound):
+        return JSONResponse(
+            {"error": "strategy_not_found", "message": str(exc.args[0])},
+            status_code=404,
+        )
+    # StrategyStopping 是 StrategyAlreadyRunning 的子类, 必须先匹配
+    if isinstance(exc, StrategyStopping):
+        return JSONResponse(
+            {"error": "strategy_stopping", "message": str(exc)},
+            status_code=409,
+        )
+    if isinstance(exc, StrategyAlreadyRunning):
+        return JSONResponse(
+            {"error": "strategy_already_running", "message": str(exc)},
+            status_code=409,
+        )
+    if isinstance(exc, StrategyRecoveryBlocked):
+        return JSONResponse(
+            {"error": "strategy_recovery_blocked", "message": str(exc)}, status_code=409,
+        )
+    if isinstance(exc, StrategyNotRunning):
+        return JSONResponse(
+            {"error": "strategy_not_running", "message": str(exc)},
+            status_code=409,
+        )
+    if isinstance(exc, DangerousConfirmationRequired):
+        return JSONResponse(
+            {
+                "error": "dangerous_confirmation_required",
+                "message": str(exc),
+                "contract_fields": list(exc.contract_fields),
+            },
+            status_code=400,
+        )
+    logger.exception("strategy operation failed", exc_info=exc)
+    return JSONResponse(
+        {"error": "strategy_operation_failed", "message": str(exc)},
+        status_code=500,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 网关自身生命周期
+# ---------------------------------------------------------------------------
+
+# 关停任务挂在模块上, 避免 create_task 的返回值被 GC 提前回收。
+_shutdown_task: "asyncio.Task | None" = None
+
+
+def _is_loopback_request(req: "Request") -> bool:
+    """是否来自本机 (127.0.0.1 / ::1)。测试桩没有 client, 视为本机。"""
+    client = getattr(req, "client", None)
+    host = getattr(client, "host", None)
+    return host is None or host in ("127.0.0.1", "::1", "localhost")
+
+
+async def _shutdown_gateway(server: Any) -> None:
+    """先让 202 回到客户端, 再触发优雅退出。
+
+    ``should_exit`` 只是让 uvicorn 的 serve() 返回; 真正的清理在
+    ``serve_http`` 的 finally 里调 ``server.stop()``: 独立策略继续运行,
+    网关上游 → ``client.close()``, tq 池 → worker 的
+    ``CloseConnect``。taskkill 会跳过全部这些, 在 TQ 里留下僵尸 run。
+    """
+    await asyncio.sleep(0.3)
+    uvicorn_server = getattr(server, "_uvicorn_server", None)
+    if uvicorn_server is not None:
+        logger.warning("gateway shutdown requested via /api/gateway/shutdown")
+        uvicorn_server.should_exit = True
+        return
+    # stdio 模式 / 测试实例: 没有 uvicorn, 直接跑 stop()。
+    try:
+        await server.stop()
+    except Exception:  # noqa: BLE001 - 关停路径不能再抛
+        logger.exception("gateway stop failed on shutdown request")
+
+
+async def gateway_shutdown_api(req: "Request") -> "JSONResponse":
+    """POST /api/gateway/shutdown — 优雅关停网关 (仅限本机)。
+
+    存在的理由: ``stop_gateway.ps1`` 现在用 ``taskkill /T /F`` 整树强杀,
+    ``atexit`` 不执行 → tqcenter 的 CloseConnect 不执行 → 量化终端里每次
+    重启都多两条僵尸 run。有了这个入口, 脚本可以先优雅停、再强杀兜底。
+
+    只接受回环地址: 控制台未启用鉴权时, 这等于"一键杀网关"。
+    """
+    global _shutdown_task
+    from starlette.responses import JSONResponse
+
+    if not _is_loopback_request(req):
+        return JSONResponse({"error": "loopback_only"}, status_code=403)
+    server = _gateway_server
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    if _shutdown_task is None or _shutdown_task.done():
+        _shutdown_task = asyncio.create_task(_shutdown_gateway(server))
+    return JSONResponse({"status": "shutting_down"}, status_code=202)
+
+
+def _strategy_server():
+    server = _gateway_server
+    if server is None or not hasattr(server, "list_strategies"):
+        return None
+    return server
+
+
+async def strategies_list_api(req: "Request") -> "JSONResponse":
+    """GET /api/strategies — 策略列表 + 扫描目录 + 注册表错误。"""
+    from starlette.responses import JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    try:
+        return JSONResponse(await server.list_strategies())
+    except Exception:  # noqa: BLE001 - 注册表坏了只影响这一页
+        logger.exception("strategies list failed")
+        return JSONResponse({"error": "strategies_list_failed"}, status_code=500)
+
+
+async def strategies_register_api(req: "Request") -> "JSONResponse":
+    """POST /api/strategies/{strategy_id}/register — 仅登记已发现策略。"""
+    from starlette.responses import JSONResponse
+    from ..core.strategy_registry import StrategyRegistrationError
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    body, err = await _read_json_object(req)
+    if err is not None:
+        return err
+    if set(body) - {"name"}:
+        return _strategy_error_response(StrategyRegistrationError("仅可设置显示名称"))
+    if "name" in body and not isinstance(body["name"], str):
+        return _strategy_error_response(StrategyRegistrationError("显示名称须为字符串"))
+    try:
+        result = await server.register_strategy(
+            req.path_params["strategy_id"], name=body.get("name"),
+        )
+        return JSONResponse(result, status_code=201)
+    except Exception as exc:
+        return _strategy_error_response(exc)
+
+
+async def strategies_start_api(req: "Request") -> "JSONResponse":
+    """POST /api/strategies/{strategy_id}/start — 起一个策略进程。"""
+    from starlette.responses import JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    body: dict = {}
+    if (await req.body()).strip():
+        body, err = await _read_json_object(req)
+        if err is not None:
+            return err
+    try:
+        result = await server.start_strategy(
+            req.path_params.get("strategy_id", ""),
+            confirm_dangerous=body.get("confirm_dangerous") is True,
+        )
+    except Exception as e:  # noqa: BLE001
+        return _strategy_error_response(e)
+    return JSONResponse(result, status_code=202)
+
+
+async def strategies_stop_api(req: "Request") -> "JSONResponse":
+    """POST /api/strategies/{strategy_id}/stop — 优雅停止, 超时强杀。"""
+    from starlette.responses import JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    try:
+        result = await server.stop_strategy(req.path_params.get("strategy_id", ""))
+    except Exception as e:  # noqa: BLE001
+        return _strategy_error_response(e)
+    return JSONResponse(result)
+
+
+async def strategies_diagnose_api(req: "Request") -> "JSONResponse":
+    from starlette.responses import JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    try:
+        return JSONResponse(await server.diagnose_strategy(req.path_params["strategy_id"]))
+    except Exception as exc:
+        return _strategy_error_response(exc)
+
+
+async def strategies_restart_api(req: "Request") -> "JSONResponse":
+    from starlette.responses import JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    body: dict = {}
+    if (await req.body()).strip():
+        body, err = await _read_json_object(req)
+        if err is not None:
+            return err
+    try:
+        result = await server.restart_strategy(
+            req.path_params["strategy_id"],
+            confirm_dangerous=body.get("confirm_dangerous") is True,
+        )
+        return JSONResponse(result, status_code=202)
+    except Exception as exc:
+        return _strategy_error_response(exc)
+
+
+async def strategies_logs_api(req: "Request") -> "JSONResponse":
+    """GET /api/strategies/{strategy_id}/logs — tail 或增量 (offset)。"""
+    from starlette.responses import JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+
+    params = req.query_params
+    source = (params.get("source") or "auto").lower()
+    if source not in ("auto", "file", "stdout"):
+        return JSONResponse(
+            {"error": "source must be auto|file|stdout"}, status_code=400
+        )
+    level = (params.get("level") or "").strip().upper() or None
+    if level is not None and level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+        return JSONResponse(
+            {"error": "level must be DEBUG|INFO|WARNING|ERROR"}, status_code=400
+        )
+    try:
+        lines = max(1, min(2000, int(params.get("lines") or 300)))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "lines must be an integer"}, status_code=400)
+    offset_raw = params.get("offset")
+    offset: int | None = None
+    if offset_raw not in (None, ""):
+        try:
+            offset = max(0, int(offset_raw))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "offset must be an integer"}, status_code=400)
+    sig = (params.get("sig") or "").strip() or None
+
+    try:
+        payload = await server.strategy_logs(
+            req.path_params.get("strategy_id", ""),
+            source=source,
+            lines=lines,
+            level=level,
+            offset=offset,
+            sig=sig,
+        )
+    except Exception as e:  # noqa: BLE001
+        return _strategy_error_response(e)
+    return JSONResponse(payload)
+
+
+async def strategies_log_download_api(req: "Request"):
+    """GET /api/strategies/{strategy_id}/logs/download — 原样下载日志。"""
+    from starlette.responses import FileResponse, JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    source = (req.query_params.get("source") or "auto").lower()
+    if source not in ("auto", "file", "stdout"):
+        return JSONResponse(
+            {"error": "source must be auto|file|stdout"}, status_code=400
+        )
+    strategy_id = req.path_params.get("strategy_id", "")
+    try:
+        path, _resolved = server.strategy_supervisor().log_path(strategy_id, source)
+    except KeyError:
+        return JSONResponse(
+            {"error": "strategy_not_found", "message": strategy_id},
+            status_code=404,
+        )
+    if path is None or not path.is_file():
+        return JSONResponse({"error": "log_not_found"}, status_code=404)
+    return FileResponse(
+        str(path), media_type="text/plain", filename=f"{strategy_id}.log"
+    )
+
+
+async def strategies_config_editor_api(req: "Request"):
+    """GET /api/strategies/{strategy_id}/config-editor — 打开策略自带的参数编辑器。
+
+    返回策略目录里的 config-editor.html 本身 (新标签页打开)。路径只由注册表
+    推导, 不接受调用方传路径, 与日志下载同一套边界。
+    """
+    from starlette.responses import FileResponse, JSONResponse
+
+    server = _strategy_server()
+    if server is None:
+        return JSONResponse({"error": "gateway_not_ready"}, status_code=503)
+    strategy_id = req.path_params.get("strategy_id", "")
+    try:
+        path = server.strategy_supervisor().config_editor_path(strategy_id)
+    except KeyError:
+        return JSONResponse(
+            {"error": "strategy_not_found", "message": strategy_id},
+            status_code=404,
+        )
+    if path is None or not path.is_file():
+        return JSONResponse(
+            {"error": "config_editor_not_found",
+             "message": "该策略目录没有 config-editor.html"},
+            status_code=404,
+        )
+    # 文件内容随策略目录变化, 不能缓存; 页面自带样式/脚本, 不需要额外 CSP。
+    return FileResponse(
+        str(path), media_type="text/html", headers={"Cache-Control": "no-store"}
+    )
+
+
+# ---------------------------------------------------------------------------
+# LUMI BROKER —— 问句转交本机 HERMES, 由它操作同花顺 LUMI
+# ---------------------------------------------------------------------------
+
+# 这个接口能驱动桌面应用、消耗模型额度, 只对本机开放。网关默认绑
+# 127.0.0.1, 但用户可能显式绑 0.0.0.0 —— 那时不能靠绑定地址兜底。
+_LUMI_HISTORY_DEFAULT = 20
+_LUMI_HISTORY_MAX = 100
+
+
+def _lumi_broker():
+    from ..lumi import get_broker
+
+    return get_broker()
+
+
+def _is_loopback(req: "Request") -> bool:
+    """直接 ASGI 调用 (测试) 没有 client, 视为本机。"""
+    client = getattr(req, "client", None)
+    host = getattr(client, "host", None) if client is not None else None
+    if not host:
+        return True
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+async def lumi_ask_api(req: "Request") -> "JSONResponse":
+    """POST /api/lumi/ask — 提交一个问题, 立即返回 job_id。"""
+    from starlette.responses import JSONResponse
+
+    from ..lumi.hermes import probe_lumi
+
+    if not _is_loopback(req):
+        return JSONResponse(
+            {"error": "loopback_only", "message": "该接口只允许本机访问"},
+            status_code=403,
+        )
+
+    broker = _lumi_broker()
+    if not broker.settings.enabled:
+        return JSONResponse(
+            {"error": "disabled", "message": "lumi_broker 已在配置里关闭"},
+            status_code=503,
+        )
+
+    body, err = await _read_json_object(req)
+    if err is not None:
+        return err
+    question = body.get("question")
+    if not isinstance(question, str) or not question.strip():
+        return JSONResponse({"error": "question 必须是非空字符串"}, status_code=400)
+
+    info = await probe_lumi(broker.settings)
+    if not info.get("running"):
+        return JSONResponse(
+            {
+                "error": "lumi_not_running",
+                "message": f"没有找到 {broker.settings.lumi.app} 窗口，请先打开同花顺 LUMI",
+            },
+            status_code=503,
+        )
+
+    try:
+        job = await broker.submit(question, new_chat=body.get("new_chat", True) is not False)
+    except ValueError as exc:
+        return JSONResponse({"error": "invalid_question", "message": str(exc)}, status_code=400)
+    return JSONResponse(job.to_dict(), status_code=202)
+
+
+async def lumi_job_api(req: "Request") -> "JSONResponse":
+    """GET /api/lumi/jobs/{job_id} — 轮询任务状态。"""
+    from starlette.responses import JSONResponse
+
+    job = _lumi_broker().get(req.path_params.get("job_id", ""))
+    if job is None:
+        return JSONResponse({"error": "job_not_found"}, status_code=404)
+    return JSONResponse(job.to_dict())
+
+
+async def lumi_history_api(req: "Request") -> "JSONResponse":
+    """GET /api/lumi/history?limit=20 — 落库的提问历史。"""
+    from starlette.responses import JSONResponse
+
+    limit, err = _positive_int_param(
+        req.query_params, "limit", _LUMI_HISTORY_DEFAULT
+    )
+    if err is not None:
+        return err
+    limit = min(limit, _LUMI_HISTORY_MAX)
+    items = await _lumi_broker().history(limit)
+    return JSONResponse({"items": items, "limit": limit})
+
+
+async def lumi_status_api(req: "Request") -> "JSONResponse":
+    """GET /api/lumi/status — HERMES / LUMI 是否就绪 + 队列深度。"""
+    from starlette.responses import JSONResponse
+
+    from ..lumi.hermes import probe_hermes, probe_lumi
+
+    broker = _lumi_broker()
+    settings = broker.settings
+    hermes_info, lumi_info = await asyncio.gather(
+        probe_hermes(settings),
+        probe_lumi(settings),
+    )
+    counts = broker.counts()
+    return JSONResponse(
+        {
+            "enabled": settings.enabled,
+            "hermes": hermes_info,
+            "lumi": lumi_info,
+            "queued": counts["queued"],
+            "running": counts["running"],
+        }
+    )
+
+
+def build_lumi_routes() -> list:
+    """LUMI BROKER 路由 (挂载进 gateway_server, 鉴权随 /api/* 中间件继承)。"""
+    from starlette.routing import Route
+
+    return [
+        Route("/api/lumi/ask", lumi_ask_api, methods=["POST"]),
+        Route("/api/lumi/jobs/{job_id}", lumi_job_api),
+        Route("/api/lumi/history", lumi_history_api),
+        Route("/api/lumi/status", lumi_status_api),
+    ]
+
+
+def build_strategy_routes() -> list:
+    """策略管理路由 (挂载进 gateway_server, 鉴权随 /api/* 中间件继承)。"""
+    from starlette.routing import Route
+
+    return [
+        Route("/api/strategies", strategies_list_api),
+        Route("/api/strategies/{strategy_id}/register", strategies_register_api, methods=["POST"]),
+        Route("/api/strategies/{strategy_id}/diagnose", strategies_diagnose_api),
+        Route("/api/strategies/{strategy_id}/restart", strategies_restart_api, methods=["POST"]),
+        # download 必须在 /logs 之前, 避免 {strategy_id} 之外的路径被误匹配。
+        Route(
+            "/api/strategies/{strategy_id}/logs/download",
+            strategies_log_download_api,
+        ),
+        Route("/api/strategies/{strategy_id}/logs", strategies_logs_api),
+        Route(
+            "/api/strategies/{strategy_id}/config-editor",
+            strategies_config_editor_api,
+        ),
+        Route(
+            "/api/strategies/{strategy_id}/start",
+            strategies_start_api,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/strategies/{strategy_id}/stop",
+            strategies_stop_api,
+            methods=["POST"],
+        ),
+    ]
+
+
 def build_upstream_routes() -> list:
     """配置写路由 (挂载进 gateway_server)。路径参数用 {name}/{path} (Starlette 1.6)。"""
     from starlette.routing import Route
@@ -2420,6 +3074,17 @@ def build_upstream_routes() -> list:
             "/api/config/upstreams/{name}",
             config_upstream_update_api,
             methods=["PUT"],
+        ),
+        # CFQuant API 目录 → 勾选发布为 MCP 工具
+        Route(
+            "/api/config/cfquant/catalog",
+            config_cfquant_catalog_api,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/config/cfquant/publish",
+            config_cfquant_publish_api,
+            methods=["POST"],
         ),
         # P3: 出厂更新中心 (模板 hash 信号 / dry-run 三方合并 / 热 apply / 备份)
         Route(
@@ -2547,7 +3212,11 @@ async def errors_api(req: "Request") -> "JSONResponse":
     query:
       - limit (默认 50): 返回条数上限
       - history (默认 false): true 时返回 SQLite 历史 + 内存近期合并去重;
-        false 仅内存近期 (秒级轮询零 I/O)
+        false 仅内存近期 (秒级轮询零 I/O); 查询本身不会清空内存缓冲
+      - tool (可选): 仅返回该工具的错误 (精确匹配, 服务端筛选)
+      - kind (可选): 仅返回该错误类别 (error_kind 精确匹配, 服务端筛选)
+
+    响应另含 ``tools``: 可筛选的工具名全集 (history=true 时含库内), 供下拉使用。
     """
     from starlette.responses import JSONResponse
 
@@ -2555,6 +3224,9 @@ async def errors_api(req: "Request") -> "JSONResponse":
     if error_resp is not None:
         return error_resp
     history = req.query_params.get("history", "false").strip().lower() in ("1", "true", "yes")
+    filter_max_len = 200
+    tool = (req.query_params.get("tool") or "").strip()[:filter_max_len] or None
+    kind = (req.query_params.get("kind") or "").strip()[:filter_max_len] or None
     server = _gateway_server
     buf = getattr(server, "_error_buffer", None) if server else None
     if buf is None:
@@ -2567,10 +3239,12 @@ async def errors_api(req: "Request") -> "JSONResponse":
             "memory_cap": 200,
             "flush_threshold": 150,
             "db_cap": 5000,
+            "tools": [],
             "timestamp": int(time.time()),
         })
     try:
-        items = await buf.query(limit=value, history=history)
+        items = await buf.query(limit=value, history=history, tool=tool, kind=kind)
+        tools = await buf.tool_options(history=history)
     except Exception:
         logger.exception("errors_api raised")
         return JSONResponse({"error": "errors_read_failed"}, status_code=500)
@@ -2584,6 +3258,7 @@ async def errors_api(req: "Request") -> "JSONResponse":
         "memory_cap": stats["memory_cap"],
         "flush_threshold": stats["flush_threshold"],
         "db_cap": stats["db_cap"],
+        "tools": tools,
         "timestamp": int(time.time()),
     })
 

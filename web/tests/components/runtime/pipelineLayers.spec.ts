@@ -6,7 +6,11 @@ import {
   buildTdxQuant,
   buildThsdk,
   emptySummary,
+  HOT_ACTIVE_PCT,
+  isHotLayer,
+  pipelineBadge,
   poolLayer,
+  type Layer,
 } from '@/components/runtime/pipelineLayers'
 import type { ThsdkMetrics, UpstreamMetrics } from '@/api/upstream-metrics'
 
@@ -389,5 +393,108 @@ describe('pipelineLayers — F2: 停用上游', () => {
       mootdxEnabled: false,
     })
     expect(list[0]).toMatchObject({ component: 'MooTDX2', isPrimary: true, disabled: true })
+  })
+})
+
+function makeLayer(over: Partial<Layer> = {}): Layer {
+  return {
+    label: 'x',
+    capacity: 10,
+    active: 0,
+    queued: 0,
+    waiters: 0,
+    waitersTotal: null,
+    total: null,
+    peak: null,
+    activePct: 0,
+    ...over,
+  }
+}
+
+describe('pipelineLayers — isHotLayer: 进度条与数字共用的告警判定', () => {
+  test('阈值常量为 90', () => {
+    expect(HOT_ACTIVE_PCT).toBe(90)
+  })
+
+  test('占用率达到阈值才算接近满载 (边界 89.9 / 90)', () => {
+    expect(isHotLayer(makeLayer({ activePct: 89.9 }))).toBe(false)
+    expect(isHotLayer(makeLayer({ activePct: 90 }))).toBe(true)
+    expect(isHotLayer(makeLayer({ activePct: 100 }))).toBe(true)
+  })
+
+  test('有排队即告警; 排队为 null (不可上报) 或 0 不算', () => {
+    expect(isHotLayer(makeLayer({ queued: 1 }))).toBe(true)
+    expect(isHotLayer(makeLayer({ queued: 0 }))).toBe(false)
+    expect(isHotLayer(makeLayer({ queued: null }))).toBe(false)
+  })
+
+  test('只有执行中但未满载不算告警 (数字不再 active>0 就变色)', () => {
+    expect(isHotLayer(makeLayer({ active: 3, activePct: 30 }))).toBe(false)
+  })
+})
+
+describe('pipelineLayers — pipelineBadge: 「并发」标签徽标口径', () => {
+  test('全部空闲/未采样: 排队、等待、告警均为 0', () => {
+    const list = buildPipelines({ mootdx: null, tdxQuant: null, thsdk: null })
+    expect(pipelineBadge(list)).toEqual({ queued: 0, waiters: 0, alerts: 0 })
+  })
+
+  test('排队取线程池内之和, 等待取闸门外之和, 与面板摘要同口径', () => {
+    const mootdx = buildMootdx({
+      thread_pool: { capacity: 8, workers: 2, active: 2, queued: 2 },
+      reader_gate: { capacity: 4, acquired: 1, waiters: 3, total: 9, peak: 2, waiters_total: 3 },
+    })
+    expect(mootdx.summary).toBe('2 执行 · 2 排队 · 3 等待')
+    expect(pipelineBadge([mootdx])).toEqual({ queued: 2, waiters: 3, alerts: 0 })
+  })
+
+  test('THSDK 的 executor 排队不可信, 不计入; 等待 (限频锁) 照常计入', () => {
+    const list = buildPipelines({
+      mootdx: null,
+      tdxQuant: null,
+      thsdk: makeThsdk({
+        worker_pool: { capacity: 1, workers: 1, active: 1, queued: 5, waiters: 2 },
+      }),
+    })
+    expect(pipelineBadge(list)).toEqual({ queued: 0, waiters: 2, alerts: 0 })
+  })
+
+  test('停用的上游 layers 为空, 不计入积压也不计入告警', () => {
+    const list = buildPipelines({
+      mootdx: null,
+      tdxQuant: null,
+      thsdk: null,
+      mootdxEnabled: false,
+      tdxQuantEnabled: false,
+      thsdkEnabled: false,
+    })
+    expect(pipelineBadge(list)).toEqual({ queued: 0, waiters: 0, alerts: 0 })
+  })
+
+  test('告警按 noteTone=warn 的组件数计: 熔断 / 指标未加载 各算 1', () => {
+    const list = buildPipelines({
+      mootdx: null, // 未采样: 中性, 不告警
+      tdxQuant: {}, // 指标未加载: 告警
+      thsdk: makeThsdk({ circuit_breaker: 'open', cb_cooldown_remaining_sec: 5 }), // 熔断: 告警
+    })
+    expect(pipelineBadge(list).alerts).toBe(2)
+  })
+
+  test('不修改传入的 pipelines', () => {
+    const list = buildPipelines({ mootdx: null, tdxQuant: null, thsdk: null })
+    const snapshot = JSON.stringify(list)
+    pipelineBadge(list)
+    expect(JSON.stringify(list)).toBe(snapshot)
+  })
+})
+
+describe('pipelineLayers — 冷却秒数向上取整', () => {
+  test('THSDK 熔断剩余秒数含小数时向上取整', () => {
+    expect(buildThsdk(makeThsdk({ circuit_breaker: 'open', cb_cooldown_remaining_sec: 12.4 })).note)
+      .toBe('13s 后自动探活')
+  })
+
+  test('THSDK 限频剩余秒数含小数时向上取整', () => {
+    expect(buildThsdk(makeThsdk({ throttle_remaining_sec: 2.1 })).note).toBe('剩 3s')
   })
 })

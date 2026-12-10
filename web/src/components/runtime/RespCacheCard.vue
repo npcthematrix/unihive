@@ -129,7 +129,6 @@ import {
   countAria,
 } from '@/utils/number'
 import { formatCountdown } from '@/utils/market-session'
-import { POLL_INTERVAL_SEC, TREND_WINDOW_SEC } from '@/constants/time'
 import { useHitRate } from '@/composables/useHitRate'
 import HitRateCard from '@/components/HitRateCard.vue'
 import MiniStat from '@/components/MiniStat.vue'
@@ -154,6 +153,10 @@ const props = defineProps<{
   breakdownUpdatedAt: number
   /** 视图的 1s 时钟 (epoch 秒), 供倒计时类文案使用。 */
   nowSec: number
+  /** H2: 响应缓存数据是冻结的旧值 (通道报错 / 超期未更新): 状态去判断色并标「已冻结」。 */
+  frozen?: boolean
+  /** M3: 趋势说明文案, 由视图经 deriveTrendCaption 统一派生 (随自动刷新开关变化)。 */
+  trendCaption: string
   cleanupLoading: boolean
   vacuumLoading: boolean
   clearLoading: boolean
@@ -176,19 +179,23 @@ const hr = useHitRate(toRef(props, 'cache'), {
 })
 
 // M2: cache 未加载 (null) 是「未知」, 只有拿到 enabled===false 才是「停用」。
+// H2: 数据是冻结的旧值时, 去掉「启用」的绿色判断并标「已冻结」, 不拿旧值冒充当前状态。
 const statusText = computed(() => {
   const c = props.cache
   if (c == null) return '未知'
-  return c.enabled ? '启用' : '停用'
+  const base = c.enabled ? '启用' : '停用'
+  return props.frozen ? `${base} · 已冻结` : base
 })
 const statusDotClass = computed(() => {
   const c = props.cache
   if (c == null) return 'status-unknown'
+  if (props.frozen) return 'status-unknown'
   return c.enabled ? 'status-online' : 'status-disabled'
 })
 const statusValueClass = computed(() => {
   const c = props.cache
   if (c == null) return 'unknown'
+  if (props.frozen) return 'frozen'
   return c.enabled ? 'on' : 'off'
 })
 
@@ -266,13 +273,6 @@ const vacuumHint = computed(() => {
     : '当前无死页, 无需整理'
 })
 
-// F1: 趋势窗口由常量派生, 不写死「10 分钟」。
-const trendCaption = computed(() => {
-  const minutes = Math.round(TREND_WINDOW_SEC / 60)
-  const window = minutes >= 1 ? `近 ${minutes} 分钟` : `近 ${TREND_WINDOW_SEC} 秒`
-  return `${window} · 每 ${POLL_INTERVAL_SEC}s 采样`
-})
-
 // R3: 行尾当前值 —— 线上只有斜率, 不给数字的话必须靠 aria-label 才能读数。
 const RATE_DOMAIN: [number, number] = [0, 1]
 const rateCurrent = computed(() => {
@@ -347,10 +347,12 @@ const breakdownMetaText = computed(() =>
 }
 
 /* 状态文字着色: 元素现在直接在本组件模板里 (不再经 MiniStat 的 #value 插槽),
-   故用普通 scoped 规则而非 :slotted。 */
-.card-state.on { color: var(--el-color-success); font-weight: 600; }
-.card-state.off { color: var(--el-text-color-secondary); }
-.card-state.unknown { color: var(--el-text-color-placeholder); }
+   故用普通 scoped 规则而非 :slotted。
+   M2: 文字一律用正文色 (success 绿字在白底仅 ~2.3:1, 不达 AA), 状态由旁边的色点表达。 */
+.card-state.on { color: var(--el-text-color-primary); font-weight: 600; }
+.card-state.off { color: var(--el-text-color-regular); }
+.card-state.unknown,
+.card-state.frozen { color: var(--el-text-color-regular); }
 
 .trunc-note {
   margin: 8px 2px 0;

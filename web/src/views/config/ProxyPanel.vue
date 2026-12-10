@@ -205,7 +205,12 @@ async function onToggle(value: boolean | string | number) {
   color: var(--cfg-text-secondary);
 }
 
+/* 文字恒为正文色 (success/warning/danger 在白底对比度约 2.3-3.1:1, 不达标);
+   状态由色点 + 边框 + 状态文字本身表达, 与「上游总览」徽标同一做法。 */
 .proxy-status-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-weight: 600;
   font-size: 0.85rem;
@@ -216,27 +221,48 @@ async function onToggle(value: boolean | string | number) {
   color: var(--el-text-color-regular);
 }
 
+.proxy-status-value::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--el-text-color-placeholder);
+}
+
 .proxy-status-value.HEALTHY {
-  color: var(--el-color-success);
   background: var(--el-color-success-light-9);
-  border-color: var(--el-color-success-light-7);
+  border-color: var(--el-color-success-light-5);
+}
+
+.proxy-status-value.HEALTHY::before {
+  background: var(--el-color-success);
 }
 
 .proxy-status-value.DEGRADED {
-  color: var(--el-color-warning);
   background: var(--el-color-warning-light-9);
-  border-color: var(--el-color-warning-light-7);
+  border-color: var(--el-color-warning-light-5);
+}
+
+.proxy-status-value.DEGRADED::before {
+  background: var(--el-color-warning);
 }
 
 .proxy-status-value.UNAVAILABLE,
 .proxy-status-value.MISSING {
-  color: var(--el-color-danger);
   background: var(--el-color-danger-light-9);
-  border-color: var(--el-color-danger-light-7);
+  border-color: var(--el-color-danger-light-5);
 }
 
+.proxy-status-value.UNAVAILABLE::before,
+.proxy-status-value.MISSING::before {
+  background: var(--el-color-danger);
+}
+
+/* 未知: 中性灰底 + 虚线边框, 与总览「未知」徽标一致 */
 .proxy-status-value.UNKNOWN {
-  color: var(--cfg-text-secondary);
+  background: var(--el-fill-color-light);
+  border-style: dashed;
 }
 
 .proxy-status-hint {

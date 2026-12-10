@@ -1,0 +1,59 @@
+# TDX 交易策略注册表 —— 控制台「TQ量化策略管理」页的数据源。
+#
+# 数据来源是「扫描 + 覆盖」: 网关扫描 scan_dirs 下所有带顶层 main() 的 .py,
+# 本文件只写需要覆盖的字段。没登记的脚本也会出现在页面上 (标记「未登记」),
+# 所以它不是白名单; 真要藏起来用 enabled: false。
+#
+# 安全边界: 页面上点「启动」= 在本机起一个 python 进程, 该进程会连
+# TdxW.exe 并可能真实下单。dangerous: true 的策略启动前强制二次确认。
+# 前端永远只能传 id, 脚本路径只从本文件 + scan_dirs 里来。
+#
+# 字段说明:
+#   scan_dirs          扫描目录 (相对路径锚定项目根, 绝对路径原样使用)
+#   python             解释器; 空 = 网关自己的解释器 (sys.executable)
+#   stop_timeout_sec   优雅停止等待上限, 超时 taskkill /T /F
+#                      给到 20s 是因为行情源降级时策略里的 tq.close() 会卡在
+#                      socket 超时上 (实测出现过 20s); 强杀会跳过 tq.close(),
+#                      TdxW.exe 里可能留下策略注册, 下次启动撞 ErrorId=12。
+#   log_dir            进程输出 (stdout/stderr) 落盘目录, 相对项目根
+#   strategies.<id>     按 id 覆盖; id 默认取脚本文件名去扩展名并小写
+#     script           脚本路径 (登记项必填; 扫描到的脚本自动填)
+#     name             页面显示名 (默认取脚本 docstring 首行)
+#     enabled          false = 不在页面显示
+#     dangerous        true = 启动前必须二次确认
+#     python / args    覆盖解释器 / 追加命令行参数
+#     env              追加环境变量 (相对路径值按项目根解析)
+#     log_file         页面读取的策略日志; 不填则按脚本里的字面量 *.log 推断
+#     config_editor    页面「策略配置」打开的参数编辑器; 相对路径按脚本目录解析,
+#                      默认 <脚本目录>/config-editor.html
+scan_dirs:
+  - "D:/new_tdx_mock/PYPlugins/user"
+python: ""
+stop_timeout_sec: 20
+log_dir: "logs/strategies"
+
+strategies:
+  # TDXTKING.py 与 tking.py 的 _configure_runtime_logging() 都硬编码写
+  # TKING.runtime.log, 不隔离会互相污染; 这里用策略自己的 TKING_LOG_FILE
+  # 环境变量把日志引到项目 logs/ 下, 页面读同一个文件。
+  # id 默认是脚本文件名去扩展名并小写 (TDXTKING.py → tdxtking)。
+  tdxtking:
+    name: TKING 日内做T信号
+    dangerous: true
+    env:
+      TKING_LOG_FILE: "logs/strategies/tdx_tking.log"
+    log_file: "logs/strategies/tdx_tking.log"
+
+  tking:
+    name: TKING (旧版脚本)
+    dangerous: true
+    enabled: false
+    env:
+      TKING_LOG_FILE: "logs/strategies/tking.log"
+    log_file: "logs/strategies/tking.log"
+  tstar:
+    name: TSTAR  intrada_t_universal 的分时诊断引擎
+    script: D:/new_tdx_mock/PYPlugins/user/tstar.py
+    # 编辑器在引擎子目录里, 不在 tstar.py 旁边。
+    config_editor: intrada_t_universal/config-editor.html
+    dangerous: true

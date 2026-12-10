@@ -592,7 +592,9 @@ export function useGatewayRuntime(options: UseGatewayRuntimeOptions = {}) {
     try {
       await resetUpstreamL1('mootdx2')
       notify.success('L1 缓存已重置')
-      await load()
+      // H1: 用 manual 语义收尾 —— 轮询在途时会排队补刷 (裸 load() 会被 inFlight 静默丢弃),
+      // 且 manual 绕过快采跳过, 强制重拉 mootdx2 指标, 重置后 L1 卡立即归零而不是停留旧值。
+      await load(true)
     } catch (error) {
       notify.error(errorMessage(error, '重置失败'))
     } finally {
@@ -624,7 +626,8 @@ export function useGatewayRuntime(options: UseGatewayRuntimeOptions = {}) {
     try {
       const resp = await vacuumCache()
       notify.success(`整理完成, 数据库 ${(resp.db_size_mb ?? 0).toFixed(2)} MB`)
-      await load()
+      // H1: 同 onResetL1 —— 裸 load() 在轮询在途时会被 inFlight 静默丢弃, 用 manual 语义排队补刷。
+      await load(true)
     } catch (error) {
       notify.error(errorMessage(error, '整理失败'))
     } finally {

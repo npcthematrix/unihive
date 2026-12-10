@@ -30,6 +30,20 @@ SOURCE_ALIASES = {
 MCP_VALID_SOURCES = ("THS", "TDX")
 MCP_VALID_BOARD_TYPES = ("industry", "concept", "region", "style")
 
+# 同花顺只提供行业/概念板块 (见 board_sync.sync_fuyao_index 的 tag_map);
+# 风格/地域只有 TDX-QUANT 有。把 style/region 传给同花顺只会得到
+# "No sectors synced" —— 若当成失败, 一次成功的 TDX 同步会被整体误报。
+FUYAO_BOARD_TYPES = ("all", "industry", "concept")
+
+
+class BoardDbNotReadyError(RuntimeError):
+    """board.db 不存在或未建表 —— 还没执行过同步。
+
+    读路径不复用 sqlite3.connect 的「缺文件即建空库」副作用: 控制台在
+    未预同步时打开 OMNI 页, 旧实现会顺手物化 0 字节 board.db, 再抛
+    "no such table: sectors" → 500。这里显式失败, 由调用方翻译成提示。
+    """
+
 
 def validate_mcp_source(source: str | None) -> str | None:
     """校验 MCP 查询入参 source。空或 all → None(不过滤)；THS/TDX 原样返回。
@@ -109,6 +123,13 @@ class OmniClient:
         # except Exception: return False 兜底, 捕获 RuntimeError 后返回不健康。
         if self._stopped:
             raise RuntimeError("OmniClient has been stopped; call start() first")
+        if not Path(self._db_path).exists():
+            # 缺库时不 connect: sqlite3 会建一个 0 字节文件, 随后 SELECT 抛
+            # "no such table" —— 既污染磁盘又让控制台拿到 500 而非"请先同步"。
+            # 建库只由写路径 (_ensure_db / run_sync) 负责。
+            raise BoardDbNotReadyError(
+                f"board data DB not found at {self._db_path}; run a sync first"
+            )
         conn = getattr(self._tls, "conn", None)
         if conn is None:
             conn = sqlite3.connect(
@@ -424,19 +445,41 @@ class OmniClient:
         return result, err
 
     async def _sync_all_sources(self, board_type: str) -> dict:
-        """all：两源独立超时并发执行，任一失败在 message 中体现。"""
+        """all：两源独立超时并发执行，任一失败在 message 中体现。
+
+        同花顺只有行业/概念板块 (FUYAO_BOARD_TYPES)，传 style/region 过去
+        必然 "No sectors synced"。这类组合只跑 TDX 并在 message 里说明跳过，
+        否则一次成功的 TDX 同步会被计为失败、控制台弹红字。
+        """
         from ..sync.board_sync import sync_fuyao_index, sync_tqquant
 
-        (fuyao_result, fuyao_err), (tdx_result, tdx_err) = await asyncio.gather(
-            self._run_source_sync("同花顺", lambda: sync_fuyao_index(board_type)),
-            self._run_source_sync("TDX-QUANT", lambda: sync_tqquant(board_type)),
-        )
+        run_fuyao = board_type in FUYAO_BOARD_TYPES
+        if run_fuyao:
+            (fuyao_result, fuyao_err), (tdx_result, tdx_err) = await asyncio.gather(
+                self._run_source_sync("同花顺", lambda: sync_fuyao_index(board_type)),
+                self._run_source_sync("TDX-QUANT", lambda: sync_tqquant(board_type)),
+            )
+        else:
+            fuyao_result, fuyao_err = {"stocks": 0}, None
+            tdx_result, tdx_err = await self._run_source_sync(
+                "TDX-QUANT", lambda: sync_tqquant(board_type)
+            )
+
         errors = [e for e in (fuyao_err, tdx_err) if e]
         stocks = fuyao_result["stocks"] + tdx_result["stocks"]
-        if not errors:
-            return {"status": "success", "message": f"两源均成功，共 {stocks} 条", "stocks": stocks}
-        # 至少一源成功 → failed 但 message 完整列出，不再静默吞掉 fuyao 失败。
-        return {"status": "failed", "message": "; ".join(errors), "stocks": stocks}
+        if errors:
+            # 至少一源成功 → failed 但 message 完整列出，不再静默吞掉 fuyao 失败。
+            return {"status": "failed", "message": "; ".join(errors), "stocks": stocks}
+        if not run_fuyao:
+            return {
+                "status": "success",
+                "message": (
+                    f"TDX-QUANT 同步成功，共 {stocks} 条"
+                    f"（同花顺不提供该板块类型, 已跳过）"
+                ),
+                "stocks": stocks,
+            }
+        return {"status": "success", "message": f"两源均成功，共 {stocks} 条", "stocks": stocks}
 
     async def _dispatch_sync(self, source: str, board_type: str) -> dict:
         """Dispatch sync to appropriate source."""
@@ -445,6 +488,14 @@ class OmniClient:
         if source == "all":
             return await self._sync_all_sources(board_type)
         if source == "fuyao":
+            # 显式拒绝, 而不是让它落到 "No sectors synced" (含义不清, 且看起来
+            # 像上游故障而非"这个源没有该类板块")。
+            if board_type not in FUYAO_BOARD_TYPES:
+                return {
+                    "status": "failed",
+                    "message": f"同花顺不提供「{board_type}」板块, 请改用 TDX-QUANT",
+                    "stocks": 0,
+                }
             result, _ = await self._run_source_sync("同花顺", lambda: sync_fuyao_index(board_type))
             return result
         if source in ("TDX", "tdxquant", "tqquant"):

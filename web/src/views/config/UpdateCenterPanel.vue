@@ -539,6 +539,7 @@ async function onApply(): Promise<void> {
 
   try {
     await ElMessageBox.confirm(message, '出厂更新强确认', {
+      customClass: 'cfg-confirm-box',
       confirmButtonText: '确认热应用',
       cancelButtonText: '取消',
       type: 'warning',

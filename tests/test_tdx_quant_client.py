@@ -21,6 +21,9 @@ def mock_tq():
     mock_tq_inst.initialize = MagicMock(return_value={"ErrorId": "0"})
     mock_tq_inst.close = MagicMock()
     mock_tq_inst.get_user_sector = MagicMock(return_value={"ErrorId": "0", "Data": []})
+    # 健康探针用的是 get_sector_list, 不是 get_user_sector: 后者内部异常时
+    # 会 _reInitialize() 并吞掉异常, 下一次调用静默重连 → 终端多一条策略记录。
+    mock_tq_inst.get_sector_list = MagicMock(return_value={"ErrorId": "0", "Data": []})
     mock_tq_inst.get_market_snapshot = MagicMock(return_value={
         "ErrorId": "0", "Now": "10.5", "LastClose": "10.0",
     })
@@ -107,7 +110,7 @@ async def test_probe_tdx_remote_port_unreachable_warns(client_config, mock_tq, c
 
 @pytest.mark.asyncio
 async def test_verify_treats_empty_list_as_ok(client_config, mock_tq):
-    """修复: tqcenter.get_user_sector() 在 DLL 失败时静默返回 [], 不抛异常.
+    """修复: 探针方法在 DLL 失败时可能静默返回 [], 不抛异常.
 
     之前的 verify 用 isinstance(result, dict) + ErrorId=='0' 判定, 导致
     返回 [] 时永远被判失败, status 永远 DEGRADED, call_tool 永远被拒。
@@ -117,7 +120,7 @@ async def test_verify_treats_empty_list_as_ok(client_config, mock_tq):
     """
     from src.unihive.api.tdx_quant_client import TdxQuantClient
     # 关键: mock 返回 list 而非 dict, 模拟真实 tqcenter 行为
-    mock_tq.get_user_sector.return_value = []   # 不是 dict
+    mock_tq.get_sector_list.return_value = []   # 不是 dict
     c = TdxQuantClient(client_config)
     ok = await c.start()
     # 必须取消 health_loop 避免后续把状态改回 HEALTHY
@@ -137,7 +140,7 @@ async def test_verify_treats_empty_list_as_ok(client_config, mock_tq):
 async def test_verify_treats_exception_as_degraded(client_config, mock_tq):
     """verify 抛异常 → DEGRADED (DLL 链路不通)."""
     from src.unihive.api.tdx_quant_client import TdxQuantClient
-    mock_tq.get_user_sector.side_effect = OSError("DLL not loaded")
+    mock_tq.get_sector_list.side_effect = OSError("DLL not loaded")
     c = TdxQuantClient(client_config)
     ok = await c.start()
     if c._health_task:
@@ -156,7 +159,7 @@ async def test_verify_treats_exception_as_degraded(client_config, mock_tq):
 async def test_verify_treats_dict_as_ok(client_config, mock_tq):
     """verify 返回 dict (即使 ErrorId 非 0) 也视为 OK — 真实数据状态由 call_tool 反映."""
     from src.unihive.api.tdx_quant_client import TdxQuantClient
-    mock_tq.get_user_sector.return_value = {"ErrorId": "6", "ErrMsg": "disconnected"}
+    mock_tq.get_sector_list.return_value = {"ErrorId": "6", "ErrMsg": "disconnected"}
     c = TdxQuantClient(client_config)
     await c.start()
     if c._health_task:
@@ -182,16 +185,16 @@ async def test_call_tool_allows_degraded_status(client_config, mock_tq):
 
     修复: call_tool 与 is_available 对齐, 仅 UNAVAILABLE 拒绝, DEGRADED 通过。
 
-    如何触发 verify 失败: 让 get_user_sector 抛异常 (ctypes 段错误 / DLL
+    如何触发 verify 失败: 让 get_sector_list 抛异常 (ctypes 段错误 / DLL
     缺失) — verify 改成"调通即 OK"后, 返回 [] 或 dict 都被视为 OK, 只有
     抛异常才算 DLL 链路不通。
     """
     from src.unihive.api.tdx_quant_client import TdxQuantClient
     # 让 verify 抛异常 → 启动后 status=DEGRADED
-    mock_tq.get_user_sector.side_effect = OSError("DLL not loaded")
+    mock_tq.get_sector_list.side_effect = OSError("DLL not loaded")
     c = TdxQuantClient(client_config)
     await c.start()
-    # 必须取消后台 health_loop, 否则 1s 后它会重试 get_user_sector 把状态改回 HEALTHY
+    # 必须取消后台 health_loop, 否则 1s 后它会重试 get_sector_list 把状态改回 HEALTHY
     if c._health_task:
         c._health_task.cancel()
         try:
@@ -204,7 +207,7 @@ async def test_call_tool_allows_degraded_status(client_config, mock_tq):
     # DEGRADED 下调 get_market_snapshot 必须真发出调用
     # 但注意: 健康探活(_health_loop)已经把 _fail_count 重置, mock 已正常返回
     # 因此这里直接 reset 一次 mock 让后续调用不抛
-    mock_tq.get_user_sector.side_effect = None
+    mock_tq.get_sector_list.side_effect = None
     mock_tq.get_market_snapshot.return_value = {
         "ErrorId": "0", "Now": "10.5", "LastClose": "10.0"
     }
@@ -281,7 +284,7 @@ async def test_call_tool_when_unavailable_returns_error(client_config, mock_tq):
 @pytest.mark.asyncio
 async def test_health_loop_marks_disconnected_after_3(client_config, mock_tq):
     from src.unihive.api.tdx_quant_client import TdxQuantClient
-    mock_tq.get_user_sector.return_value = {"ErrorId": "6"}
+    mock_tq.get_sector_list.return_value = {"ErrorId": "6"}
     c = TdxQuantClient(client_config)
     await c.start()
     # 等 3 次探活周期（interval=1s + 少量缓冲）
@@ -666,12 +669,14 @@ async def test_call_timeouts_trip_circuit_breaker(mock_tq):
 
 
 @pytest.mark.asyncio
-async def test_pool_exhaustion_trips_breaker_on_first_timeout(mock_tq, monkeypatch):
-    """池已无空闲 worker 时, 一次超时就该降级 —— 不必等满 10 次失败计数。
+async def test_pool_exhaustion_does_not_trip_breaker_on_first_timeout(
+    mock_tq, monkeypatch
+):
+    """池耗尽时一次超时只计数, 不立刻熔断 (2026-11-25 行为调整)。
 
-    ``wait_for`` 取消不了已经进 DLL 的线程, 每次超时都留下一个僵尸 worker
-    (tqcenter 内部 timeout_ms 最长 60s)。若等到 ``unavailable_threshold=10``
-    次超时才降级, 10 个 worker 早已全被僵尸占满, 期间所有请求只能排队。
+    旧行为: 池打满 + 一次超时 → 置 UNAVAILABLE + 30s 冷却。实测把一次瞬时
+    排队放大成半分钟全量不可用, 而且健康探针自己抢不到槽位也会触发。
+    现在熔断只由 _record_failure 的阈值决定; 饱和由闸门快速失败兜住。
     """
     import time as _time
 
@@ -709,9 +714,10 @@ async def test_pool_exhaustion_trips_breaker_on_first_timeout(mock_tq, monkeypat
     r = await c.call_tool("get_market_snapshot", {"stock_code": "600519.SH"})
     assert r.success is False
     assert c._fail_count == 1, "计数仍应只加 1"
-    assert c.status == UpstreamStatus.UNAVAILABLE, (
-        f"池耗尽时首次超时就应降级, 实际 {c.status}"
+    assert c.status == UpstreamStatus.HEALTHY, (
+        f"单次超时不应熔断, 实际 {c.status}"
     )
+    assert c._cooldown_until == 0.0, "不应开冷却窗"
 
 
 @pytest.mark.asyncio
@@ -792,10 +798,16 @@ async def test_call_limit_rejects_when_slots_full(client_config, mock_tq):
     await asyncio.to_thread(started.wait, 2)
     second = await c.call_tool("get_market_snapshot", {"stock_code": "000001.SZ"})
     assert second.success is False
-    assert "busy" in (second.error or "") or "unavailable" in (second.error or "")
-    assert c.status == UpstreamStatus.UNAVAILABLE
+    assert "busy" in (second.error or "")
+    assert c.status == UpstreamStatus.HEALTHY, (
+        f"闸门满只是背压, 不该把上游置为不可用, 实际 {c.status}"
+    )
+    assert c._cooldown_until == 0.0, "不应开冷却窗"
     release.set()
     await first
+    # 槽位空出来后必须立刻恢复服务 (旧实现要等 30s 冷却)
+    third = await c.call_tool("get_market_snapshot", {"stock_code": "600000.SH"})
+    assert third.success is True
 
 
 @pytest.mark.asyncio
@@ -933,7 +945,7 @@ async def test_multi_instance_routes_through_process_pool(monkeypatch):
     zb = await c.call_tool("formula_zb", {"stock_code": "600519.SH"})
     assert zb.success is True
     methods = [row[0] for row in calls]
-    assert "get_user_sector" in methods
+    assert "get_sector_list" in methods
     assert "get_market_snapshot" in methods
     sticky_zb = [row for row in calls if row[0] == "formula_zb"]
     assert sticky_zb and sticky_zb[0][2] is True
@@ -943,3 +955,69 @@ async def test_multi_instance_routes_through_process_pool(monkeypatch):
     await c.stop()
     assert c._pool is None
 
+
+
+# ========== 2026-11-25: 闸门饱和 / 上层取消 / 探针旁路 ==========
+
+
+@pytest.mark.asyncio
+async def test_cancel_keeps_slot_until_dll_returns(client_config, mock_tq):
+    """上层取消 (router.wait_for) 不能让槽位提前释放。
+
+    旧实现只捕获 asyncio.TimeoutError: CancelledError 漏到 finally 立刻
+    归还槽位, 第二个调用于是被放进同一份 DLL, _drain_inflight 也会以为
+    没人在跑, close 与在途 DLL 调用重叠。
+    """
+    from src.unihive.api.tdx_quant_client import TdxQuantClient
+
+    started = threading.Event()
+
+    def slow(**_kwargs):
+        started.set()
+        time.sleep(0.5)
+        return {"ErrorId": "0"}
+
+    mock_tq.get_market_snapshot = slow
+    c = TdxQuantClient(client_config)
+    c._tq = mock_tq
+    c._status = UpstreamStatus.HEALTHY
+    c._call_limit = 1
+    c._call_sema = asyncio.Semaphore(1)
+
+    task = asyncio.create_task(
+        c.call_tool("get_market_snapshot", {"stock_code": "600519.SH"})
+    )
+    assert await asyncio.to_thread(started.wait, 2)
+    assert c._inflight == 1
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert c._inflight == 1, "DLL 调用还在跑, 槽位不能提前归还"
+    assert c._call_sema.locked()
+
+    await asyncio.sleep(0.8)  # 等线程返回 + done 回调
+    assert c._inflight == 0
+    assert not c._call_sema.locked()
+
+
+@pytest.mark.asyncio
+async def test_probe_bypasses_gate_in_pool_mode(client_config, mock_tq):
+    """多实例模式下健康探针不抢业务槽位, 也不因抢不到而熔断。"""
+    from src.unihive.api.tdx_quant_client import TdxQuantClient, _TdxQuantDraining
+
+    c = TdxQuantClient(client_config)
+    c._pool = object()  # 只需非 None: probe 走 fn= 分支, 不碰真实 pool
+    c._call_limit = 1
+    c._call_sema = asyncio.Semaphore(1)
+    await c._call_sema.acquire()  # 业务槽位占满
+    try:
+        r = await c._call_tq(fn=lambda: {"ErrorId": "0"}, probe=True)
+        assert r == {"ErrorId": "0"}
+        # 非探针调用仍然受闸门约束 (0.5s 内抢不到 → 快速失败)
+        with pytest.raises(_TdxQuantDraining):
+            await c._call_tq(fn=lambda: {"ErrorId": "0"})
+        assert c.status != UpstreamStatus.UNAVAILABLE
+    finally:
+        c._call_sema.release()

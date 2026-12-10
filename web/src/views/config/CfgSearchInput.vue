@@ -1,7 +1,7 @@
 <!--
   配置页三个面板 (Upstreams / Tools / Mapping) 共用的搜索框。
 
-  统一为 Element Plus 的 el-input: 与「MCP APIs」「MCP 浏览器」的搜索框是同一个
+  统一为 Element Plus 的 el-input: 与「MCP APIs」的搜索框是同一个
   控件 —— 同一套放大镜图标、清除按钮、聚焦外环。此前这里是手写的 <input> +
   自绘 "×", 三个页面的搜索框长得不一样, 而且重复实现了 EP 已有的清除逻辑。
 

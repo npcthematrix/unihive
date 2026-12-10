@@ -161,7 +161,7 @@ body {
 /* ============================================================================
    搜索框容器 — UpstreamsPanel / MappingPanel / ToolsPanel 复用
    原先 3 个 panel 都复制了同一份 HTML + 响应式逻辑, 抽公共 class。
-   控件本身已统一为 Element Plus 的 el-input (与 MCP APIs / MCP 浏览器同款),
+   控件本身已统一为 Element Plus 的 el-input (与 MCP APIs 同款),
    这里只负责宽度: 面板内默认 360px, 工具栏里由父级 flex 撑开。
    ============================================================================ */
 
@@ -913,3 +913,9 @@ details[open] .cfg-section-toggle {
   }
 }
 
+
+/* 配置页确认框: 文案里的换行符需要按换行渲染 (ElMessageBox 默认 white-space: normal 会吞掉)。 */
+.cfg-confirm-box .el-message-box__message {
+  white-space: pre-wrap;
+  line-height: 1.6;
+}

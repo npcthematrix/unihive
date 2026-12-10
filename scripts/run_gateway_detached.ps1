@@ -30,6 +30,9 @@ $PidFile   = Join-Path $LogDir 'gateway.pid'
 # install 捕获并明确报错, 而不是用错误路径启动后静默失败。
 function Resolve-UnihiveExe {
     param()
+    # 优先用仓库自己的 .venv, 避免被 PATH / 全局 Python313 的 unihive.exe 抢先
+    $venvExe = Join-Path (Split-Path -Parent $PSScriptRoot) '.venv\Scripts\unihive.exe'
+    if (Test-Path $venvExe) { return $venvExe }
     $cmd = Get-Command unihive -ErrorAction SilentlyContinue
     if ($cmd -and (Test-Path $cmd.Source)) { return $cmd.Source }
     $fallback = 'C:\Users\admin\AppData\Local\Programs\Python\Python313\Scripts\unihive.exe'

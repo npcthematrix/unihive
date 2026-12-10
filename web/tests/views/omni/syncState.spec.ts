@@ -5,6 +5,7 @@ import {
   isRecentRunning,
   resolveSyncPhase,
   shouldPoll,
+  sourceScopeHint,
   syncHint,
   type SyncPhase,
 } from '@/views/omni/syncState'
@@ -109,5 +110,23 @@ describe('syncHint', () => {
       if (p === 'idle') continue
       expect(syncHint(p, 5, 4).length).toBeGreaterThan(0)
     }
+  })
+})
+
+describe('sourceScopeHint', () => {
+  test('全部 + 风格/地域 → 提示只有 TDX 会同步', () => {
+    expect(sourceScopeHint('all', 'style')).toContain('TDX-QUANT')
+    expect(sourceScopeHint('all', 'region')).toContain('TDX-QUANT')
+  })
+
+  test('两源都支持的类型不提示', () => {
+    expect(sourceScopeHint('all', 'industry')).toBe('')
+    expect(sourceScopeHint('all', 'concept')).toBe('')
+    expect(sourceScopeHint('all', 'all')).toBe('')
+  })
+
+  test('单源选择不提示（fuyao 的类型已被下拉收窄）', () => {
+    expect(sourceScopeHint('fuyao', 'style')).toBe('')
+    expect(sourceScopeHint('tqquant', 'style')).toBe('')
   })
 })

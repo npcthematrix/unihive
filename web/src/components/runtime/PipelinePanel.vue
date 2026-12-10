@@ -51,16 +51,25 @@
             <i class="status-dot" :class="`status-${p.state}`" aria-hidden="true" />
             {{ STATUS_TEXT[p.state] ?? '未知' }}
           </span>
-          <span class="pipeline-summary">{{ p.summary }}</span>
+          <span class="pipeline-summary" :class="{ 'is-backlogged': p.backlogged }">{{ p.summary }}</span>
         </div>
         <div class="layer-list">
           <div v-for="layer in p.layers" :key="layer.label" class="layer-row">
             <span class="layer-label">{{ layer.label }}</span>
             <div class="layer-bar">
-              <div class="bar-track">
+              <!-- 无障碍: 进度条本身是 div, 读屏只会读到文字; 用 meter 语义带出 占用/容量。 -->
+              <div
+                class="bar-track"
+                role="meter"
+                :aria-label="`${p.component} ${layer.label}占用`"
+                aria-valuemin="0"
+                :aria-valuemax="layer.capacity"
+                :aria-valuenow="Math.min(layer.active, layer.capacity)"
+                :aria-valuetext="`${layer.active}/${layer.capacity}`"
+              >
                 <div
                   class="bar-active"
-                  :class="{ 'is-hot': isHot(layer) }"
+                  :class="{ 'is-hot': isHotLayer(layer) }"
                   :style="{ width: `${layer.activePct}%` }"
                 />
               </div>
@@ -70,7 +79,7 @@
                 +{{ layer.queued ?? 0 }} 排队
               </span>
             </div>
-            <span class="layer-num" :class="{ busy: layer.active > 0 || (layer.queued ?? 0) > 0 }">
+            <span class="layer-num" :class="{ 'is-hot': isHotLayer(layer) }">
               {{ layer.active }}/{{ layer.capacity }}
               <span v-if="layer.waiters > 0" class="layer-waiters">{{ layer.waiters }} 等待</span>
             </span>
@@ -97,7 +106,7 @@ import type { UpstreamMetrics, ThsdkMetrics } from '@/api/upstream-metrics'
 import type { UpstreamStatus, UpstreamStatusValue } from '@/api/status'
 import { FAST_POLL_INTERVAL_MS } from '@/constants/time'
 import { formatHMS } from '@/utils/time'
-import { buildPipelines, type Layer, type UpstreamKey } from './pipelineLayers'
+import { buildPipelines, isHotLayer, type UpstreamKey } from './pipelineLayers'
 import { STATUS_TEXT } from './upstreamTable'
 
 /**
@@ -112,6 +121,8 @@ const props = defineProps<{
   upstreams?: Record<string, UpstreamStatus>
   /** 最近一次组件指标采样时刻 (sec); 0 = 从未采样。 */
   sampledAt?: number
+  /** 当前时刻 (sec, 与 sampledAt 同源时钟): 用来判断采样是否已变旧。 */
+  nowSec?: number
   /** 页头「自动刷新」开关: 关闭时本标签只在切入时补采一次。 */
   autoRefresh?: boolean
   /** 三个组件指标源的失败汇总; 空串 = 全部正常。 */
@@ -136,13 +147,10 @@ const pipelines = computed(() =>
   }).map((p) => ({
     ...p,
     state: p.disabled ? null : upstreamState(p.upstreamKey),
+    // 有排队或有等待者 → 标题行摘要转告警色
+    backlogged: p.layers.some((l) => (l.queued ?? 0) > 0 || l.waiters > 0),
   })),
 )
-
-/** L2: 接近满载或已有排队 → 条转告警色, 让饱和度一眼可见。 */
-function isHot(layer: Layer): boolean {
-  return layer.activePct >= 90 || (layer.queued ?? 0) > 0
-}
 
 /** L7: 累计值加千分位; null 显示占位。 */
 function formatCount(n: number | null): string {
@@ -153,11 +161,21 @@ const sampledLabel = computed(() =>
   props.sampledAt ? formatHMS(props.sampledAt * 1000) : '',
 )
 
-const cadenceLabel = computed(() =>
-  props.autoRefresh === false
-    ? '自动刷新已关闭, 数据不会自行更新'
-    : `每 ${FAST_POLL_INTERVAL_MS / 1000} 秒快采`,
-)
+/** 超过 3 个快采周期没有新采样, 视为数据变旧 (后台标签页/请求挂起/连续失败)。 */
+const STALE_AFTER_CYCLES = 3
+
+/** 距上次采样已过的秒数; 变旧才返回 >0, 否则 0 (从未采样/自动刷新关闭不算变旧)。 */
+const staleSec = computed(() => {
+  if (!props.sampledAt || !props.nowSec || props.autoRefresh === false) return 0
+  const age = props.nowSec - props.sampledAt
+  return age > (FAST_POLL_INTERVAL_MS / 1000) * STALE_AFTER_CYCLES ? Math.floor(age) : 0
+})
+
+const cadenceLabel = computed(() => {
+  if (props.autoRefresh === false) return '自动刷新已关闭, 数据不会自行更新'
+  if (staleSec.value > 0) return `已 ${staleSec.value} 秒未更新, 下方可能不是实时数据`
+  return `每 ${FAST_POLL_INTERVAL_MS / 1000} 秒快采`
+})
 </script>
 
 <style scoped>
@@ -228,8 +246,9 @@ const cadenceLabel = computed(() =>
 
 .pipeline-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 10px;
+  gap: 4px 10px;
   margin-bottom: 8px;
 }
 
@@ -262,9 +281,17 @@ const cadenceLabel = computed(() =>
   color: var(--el-text-color-secondary);
 }
 
+/* 摘要靠右, 与名称/状态拉开层次; 有排队或等待时转告警色 (与 .layer-num.is-hot 同一语义) */
 .pipeline-summary {
+  margin-left: auto;
   font-size: 12px;
-  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-regular);
+}
+
+.pipeline-summary.is-backlogged {
+  color: var(--el-color-warning-dark-2);
+  font-weight: 600;
 }
 
 .layer-list {
@@ -355,11 +382,12 @@ const cadenceLabel = computed(() =>
   font-size: 12px;
   text-align: right;
   font-variant-numeric: tabular-nums;
-  color: var(--el-text-color-secondary);
+  color: var(--el-text-color-regular);
 }
 
-.layer-num.busy {
-  color: var(--el-color-primary);
+/* 与进度条 is-hot 共用 isHotLayer: 只有接近满载/有排队才变色, 不再 active>0 就加粗 */
+.layer-num.is-hot {
+  color: var(--el-color-warning-dark-2);
   font-weight: 600;
 }
 
@@ -393,12 +421,16 @@ const cadenceLabel = computed(() =>
   color: var(--el-text-color-secondary);
 }
 
+/* 琥珀色文字在白底仅 ~2.4:1, 不达 AA: 文字保持正文色, 告警由左侧色条承担 */
 .pipeline-note.is-warn {
-  color: var(--el-color-warning);
+  padding-left: 8px;
+  border-left: 3px solid var(--el-color-warning);
+  color: var(--el-text-color-regular);
 }
 
 /* L4: 窄屏只把进度条与累计换行, 标签和数字仍同一行 (每层 3 行 → 3 行内紧凑) */
-@media (max-width: 700px) {
+/* 断点按窗口宽度算、没扣侧边栏, 面板实际可用宽度更窄, 故从 700px 提到 900px */
+@media (max-width: 900px) {
   .layer-row {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:

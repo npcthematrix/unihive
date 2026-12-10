@@ -92,6 +92,19 @@ def classify_exception(exc: Exception) -> TdxQuantError:
             message=f"调用通达信超时：{str(exc)[:200]}",
             recoverable=True,
         )
+    # 多实例模式下父进程通过 Pipe 与策略子进程通信: 子进程被 DLL 打崩
+    # (访问违例) 时 recv 抛 EOFError, 子进程已退出时 send 抛 BrokenPipeError。
+    # 这两类以前落到 UNKNOWN, 于是 call_tool 不计数、不重连 —— 反复崩溃的
+    # 实例永远不熔断。归到链路级故障后走 _record_failure 的正常路径。
+    if isinstance(exc, (EOFError, BrokenPipeError)):
+        return TdxQuantError(
+            error_type=TdxQuantErrorType.UPSTREAM_UNAVAILABLE,
+            message=(
+                f"通达信策略子进程连接已断开：{type(exc).__name__}: "
+                f"{str(exc)[:200]}"
+            ),
+            recoverable=True,
+        )
     if isinstance(exc, ConnectionError):
         return TdxQuantError(
             error_type=TdxQuantErrorType.UPSTREAM_UNAVAILABLE,

@@ -1109,6 +1109,7 @@ class ConfigStore:
         entities: list[dict[str, Any]],
         *,
         expected_revision: int | None = None,
+        publish_mode: str | None = None,
     ) -> int:
         """批量写入 ``origin='user'`` 工具实体 (OpenAPI 实时导入专用)。
 
@@ -1121,6 +1122,9 @@ class ConfigStore:
           source_file), **position 保持, 本地门控列
           (cache_ttl_key/requires_env/publish_mode) 恒保留现值** ——
           OpenAPI 导入只改契约, 用户的 hidden/TTL/env 门控不能被刷新冲掉;
+        - ``publish_mode`` 显式传入时覆盖门控列 (新行与已有行都写该值)。
+          目录「重新发布」需要把 hidden 行拉回 default, 否则门控保留会让
+          重发布静默 no-op; 默认 None 保持上述保留语义;
         - **origin 恒写 'user'**, 即使实体自称 builtin;
         - 全批净效果为零 (空列表 / 逐字段一致) 不 bump。
 
@@ -1164,7 +1168,10 @@ class ConfigStore:
                             "description": entity.get("description", ""),
                             "cache_ttl_key": entity.get("cache_ttl_key"),
                             "requires_env": entity.get("requires_env"),
-                            "publish_mode": entity.get("publish_mode", "default"),
+                            "publish_mode": (
+                                publish_mode
+                                or entity.get("publish_mode", "default")
+                            ),
                             "mapping_json": mapping_json,
                             "spec_json": _dumps(spec),
                             "source_file": entity.get("source_file"),
@@ -1180,6 +1187,7 @@ class ConfigStore:
                 # position); 保留的抽取列回写进 spec, 与 entity_edit 同语义。
                 spec = _spec_with_gate_columns(entity["spec"], row[3], row[4])
                 spec_json = _dumps(spec)
+                target_publish_mode = publish_mode or row[5]
                 # 净变化只比契约列 + source_file (门控列已保留为现值)。
                 unchanged = (
                     entity["routing"] == row[1]
@@ -1187,6 +1195,7 @@ class ConfigStore:
                     and mapping_json == row[6]
                     and spec_json == row[7]
                     and entity.get("source_file") == row[8]
+                    and target_publish_mode == row[5]
                 )
                 if unchanged:
                     continue
@@ -1198,7 +1207,7 @@ class ConfigStore:
                         "description": entity.get("description", ""),
                         "cache_ttl_key": row[3],
                         "requires_env": row[4],
-                        "publish_mode": row[5],
+                        "publish_mode": target_publish_mode,
                         "mapping_json": mapping_json,
                         "spec_json": spec_json,
                         "source_file": entity.get("source_file"),

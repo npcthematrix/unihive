@@ -217,6 +217,14 @@ def validate_config(config: dict) -> list[str]:
             pass  # OMNIDATA client, no extra fields required
         elif cfg.get("type") == "thsdk":
             pass  # THSDK client; credentials come from THS_USERNAME/THS_PASSWORD env
+        elif cfg.get("type") == "cfquant":
+            # 本地 REST 服务: base_url 必填; api_key 允许为空 (健康检查与
+            # 部分公开接口不需要鉴权), 空 key 时受限接口在调用期返回 401,
+            # 而不是让整个网关起不来。
+            if not cfg.get("base_url"):
+                errors.append(
+                    f"upstream {name!r} type=cfquant missing 'base_url'"
+                )
         else:
             errors.append(f"upstream {name!r} unknown type: {cfg.get('type')!r}")
 

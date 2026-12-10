@@ -375,6 +375,9 @@ class LifecycleMixin:
                 logger.info(f"Waiting for {active} in-flight requests to complete...")
                 await asyncio.sleep(0.5)
 
+        # 策略持有自己的 TQ 连接; 网关关闭时保留运行中的策略进程。
+        await self.stop_all_strategies(preserve_running=True)
+
         # 与热开关互斥: 否则禁用/启用可能在 gather 快照后才 pop/登记 client,
         # 新 client 被最后的 upstreams.clear() 丢弃而未 stop (httpx/子进程泄漏)。
         # 锁内协程若在关停止于 _start_upstream_client, 等其结束后一并 gather。

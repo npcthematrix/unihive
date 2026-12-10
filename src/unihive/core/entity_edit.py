@@ -56,6 +56,17 @@ class DangerousConfirmationRequired(ValueError):
         )
 
 
+class ToolNameConflict(ValueError):
+    """目录发布时目标工具名已被非本目录来源占用。"""
+
+    def __init__(self, conflicts: list[str]):
+        self.conflicts = list(conflicts)
+        super().__init__(
+            "tool name(s) already exist and are not owned by the cfquant "
+            "catalog: " + ", ".join(self.conflicts)
+        )
+
+
 def contract_fields_in_patch(patch: dict[str, Any]) -> set[str]:
     """patch 触及的契约层字段集合 (空集 = 纯描述层编辑)。"""
     return TOOL_CONTRACT_FIELDS & set(patch)

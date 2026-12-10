@@ -105,7 +105,13 @@ _METHOD_HEADING = re.compile(
     # 标题行允许反引号之后还有尾注 (如 `### 9.6 批量调用选股公式 `formula_process_mul_xg` ⭐推荐`)。
     # 旧正则用 \s*$ 锚行尾, 尾注会让整行匹配失败 —— 该小节于是被并进上一节,
     # 上一节的 section 里因此混入它的参数表 (formula_get_data 被塞进 10 个参数)。
-    r"^###\s+\d+\.\d+\s+(?P<title>[^`\n]+?)`(?P<name>[A-Za-z_][A-Za-z0-9_]*)`[^\n]*$",
+    #
+    # title 用 `*?` 而不是 `+?`: 有一批标题把方法名紧跟在编号后面
+    # (`### 2.13 `get_pricevol`: ...`), 编号与反引号之间没有描述文字。
+    # `+?` 要求至少一个字符, 这类小节整段被丢弃 —— get_pricevol /
+    # get_match_stkinfo / formula_process_mul_exp / formula_get_all /
+    # formula_get_info 五个方法因此从未出现在对外工具表里。
+    r"^###\s+\d+\.\d+\s*(?P<title>[^`\n]*?)`(?P<name>[A-Za-z_][A-Za-z0-9_]*)`[^\n]*$",
     re.MULTILINE,
 )
 _PARAM_ROW = re.compile(
@@ -242,7 +248,15 @@ def _extract_bullet_descriptions(section: str) -> dict[str, str]:
     return out
 
 _METHOD_HEADING_ALT = re.compile(
-    r"^####\s+(?P<title>[^`\n]*?)`(?P<name>[A-Za-z_][A-Za-z0-9_]*)`\s*$",
+    # 无编号小节: `#### 创建板块 `create_sector`` 与 `### `download_file``。
+    # 之前只认四级标题, `### `download_file`` 整段被并进上一节 —— 既丢了
+    # download_file 本身, 也把它的说明文字当成了 get_subscribe_hq_stock_list
+    # 的描述 (后者小节里只有一行签名, 没有正文)。
+    # 三级标题里 `### `tq.initialize(...)`` 这类不会被误判: name 后面紧跟的是
+    # `.` 而不是结尾的 `, 整行不匹配。
+    # 必须排除带编号的标题 (`### 2.1 获取K线行情 `get_market_data``) —— 那些
+    # 由上面的 _METHOD_HEADING 负责, 两边都匹配会报 duplicate method。
+    r"^#{3,4}\s+(?!\d+\.\d+\s)(?P<title>[^`\n]*?)`(?P<name>[A-Za-z_][A-Za-z0-9_]*)`\s*$",
     re.MULTILINE,
 )
 
@@ -461,6 +475,30 @@ def normalize_param_type(method: str, param_name: str, raw_type: str | None) -> 
     return raw_type or "str"
 
 
+def coerce_enum(type_name: str, values: list[str]) -> list | None:
+    """把文档里抓到的枚举值转成参数类型上的真实取值；不适用时返回 None。
+
+    文档一律用反引号写取值，数值参数也写成 ``0``/``1``。直接把字符串塞进
+    Literal 会生成**字符串枚举**，两头都不通：
+    - 调用方按 int 传 → pydantic 以 "Input should be '0'" 打回
+      （实测 ``formula_set_data(dividend_type=1)`` 校验失败）；
+    - 调用方照 schema 传 ``"1"`` → tqcenter 的 ``type(value) is not int``
+      判定非法，静默返回 ``{}``。
+
+    所以 int 参数要转成 int 枚举；List/Dict/bool 这类参数上的「枚举」是文档
+    里的取值说明（如 ``bs_flag_list`` 的 0=买 1=卖），不是封闭集合，直接丢弃
+    —— 否则 Literal 会把 List[str] 整个换掉，传数组必然校验失败。
+    """
+    if type_name == "str":
+        return values
+    if type_name == "int":
+        try:
+            return sorted(int(v) for v in values)
+        except ValueError:
+            return None
+    return None
+
+
 # ---------- 构造 spec ----------
 
 def build_tool_specs(methods: list[dict]) -> list[dict]:
@@ -479,6 +517,8 @@ def build_tool_specs(methods: list[dict]) -> list[dict]:
                 "description": p["description"],
             }
             enum_vals = extract_enum_from_description(p["description"])
+            if enum_vals:
+                enum_vals = coerce_enum(normalized_type, enum_vals)
             if enum_vals:
                 param["enum"] = enum_vals
             params_out.append(param)

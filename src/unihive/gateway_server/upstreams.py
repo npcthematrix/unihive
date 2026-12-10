@@ -6,6 +6,7 @@
 import asyncio
 import logging
 
+from ..api.cfquant_client import CfquantClient, CfquantConfig
 from ..api.fuyao_client import FuyaoClient, FuyaoConfig
 from ..api.mootdx2_client import MooTDX2Client, MooTDX2Config
 from ..api.omni_client import OmniClient, OmniConfig
@@ -296,6 +297,22 @@ class UpstreamControlMixin:
             # 防 config.db 旧 30s 值反超路由 10s 致单 worker 僵尸。
             thsdk_cfg = ThsdkConfig.from_dict(name, cfg, self._per_upstream_timeout)
             return ThsdkClient(thsdk_cfg)
+        if cfg.get("type") == "cfquant":
+            # 本地 REST 服务 (非 MCP)。账号选择器只从这里注入, 工具参数
+            # 不允许指定账号, 防止调用方伪造其他绑定。
+            cfquant_cfg = CfquantConfig(
+                name=name,
+                base_url=cfg.get("base_url", "http://127.0.0.1:8765"),
+                api_key=cfg.get("api_key", "") or "",
+                account_id=cfg.get("account_id", "") or "",
+                account_type=cfg.get("account_type", "") or "",
+                bridge_id=cfg.get("bridge_id", "") or "",
+                timeout_seconds=float(cfg.get("timeout_seconds", 15) or 15),
+                connect_timeout_seconds=float(
+                    cfg.get("connect_timeout_seconds", 3) or 3
+                ),
+            )
+            return CfquantClient(cfquant_cfg)
         upstream_type = cfg.get("type")
         if upstream_type is None:
             # 历史契约: 缺 type 键 = 通用 stdio MCP 扩展点 (UpstreamClient)。
@@ -309,7 +326,7 @@ class UpstreamControlMixin:
             # fail-fast 并列出合法值。
             valid_types = (
                 "http", "mootdx2", "tdx_quant", "omni",
-                "thsdk", "stdio",
+                "thsdk", "cfquant", "stdio",
             )
             raise ValueError(
                 f"upstream {name!r}: 未知 type={cfg.get('type')!r}; "

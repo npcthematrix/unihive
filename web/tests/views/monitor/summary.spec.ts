@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'vitest'
-import { deriveGatewaySummary, type SummaryItem } from '@/views/monitor/summary'
+import {
+  deriveGatewayFreshness,
+  deriveGatewaySummary,
+  type SummaryItem,
+} from '@/views/monitor/summary'
 import type { GatewayStatus, UpstreamStatus, UpstreamStatusValue } from '@/api/status'
 import type { RuntimeStats } from '@/api/runtime'
 
@@ -205,12 +209,50 @@ describe('deriveGatewaySummary — 运行态指标', () => {
     ])
   })
 
-  test('PID / 运行时长 / 单位后缀 / 在途 busy 着色', () => {
+  test('PID / 运行时长 / 单位后缀', () => {
     const items = deriveGatewaySummary(makeStatus(['online']), runtime)
     expect(pick(items, '网关进程').value).toBe('PID 1')
     expect(pick(items, '运行时长').value).toBe('10秒')
     expect(pick(items, '近 1 分钟调用').unit).toBe('次')
-    expect(pick(items, '在途请求').tone).toBe('busy')
+  })
+
+  test('F5: 在途请求 > 0 只是正常忙碌, 不着色 (不再 busy)', () => {
+    const items = deriveGatewaySummary(makeStatus(['online']), runtime)
+    expect(pick(items, '在途请求').value).toBe('3')
+    expect(pick(items, '在途请求').tone).toBeUndefined()
+  })
+
+  test('F3: 字段缺失 (非整个 runtime 缺失) 一律「—」, 不伪装成 0', () => {
+    const items = deriveGatewaySummary(makeStatus(['online']), {
+      ...runtime,
+      active_requests: undefined,
+      calls_last_1m: undefined,
+      calls_last_5m: undefined,
+      tool_count: undefined,
+    } as unknown as RuntimeStats)
+    expect(pick(items, '在途请求').value).toBe('—')
+    expect(pick(items, '近 1 分钟调用').value).toBe('—')
+    expect(pick(items, '近 1 分钟调用').unit).toBeUndefined()
+    expect(pick(items, '近 5 分钟调用').value).toBe('—')
+    expect(pick(items, 'MCP 工具').value).toBe('—')
+  })
+
+  test('F7: 网关进程补「启动于」说明 (快照时刻 − 运行时长)', () => {
+    const items = deriveGatewaySummary(makeStatus(['online']), {
+      ...runtime,
+      timestamp: 1_700_000_000,
+      uptime_seconds: 3600,
+    })
+    expect(pick(items, '网关进程').note).toMatch(/^启动于 \d{2}-\d{2} \d{2}:\d{2}$/)
+  })
+
+  test('F7: 数据不全时不编造启动时刻', () => {
+    expect(pick(deriveGatewaySummary(makeStatus(['online']), null), '网关进程').note).toBeUndefined()
+    const items = deriveGatewaySummary(makeStatus(['online']), {
+      ...runtime,
+      uptime_seconds: null,
+    })
+    expect(pick(items, '网关进程').note).toBeUndefined()
   })
 
   test('空闲时在途请求不着色 (0 不是「忙」)', () => {
@@ -228,5 +270,165 @@ describe('deriveGatewaySummary — 运行态指标', () => {
       { ...runtime, uptime_seconds: null },
     )
     expect(pick(items, '运行时长').value).toBe('—')
+  })
+})
+
+describe('deriveGatewaySummary — 分组与悬停说明', () => {
+  test('L1: 上游健康 2 格 + 运行态 6 格, 按 group 拆分', () => {
+    const items = deriveGatewaySummary(makeStatus(['online']), runtime)
+    expect(items.filter((i) => i.group === 'health').map((i) => i.label)).toEqual([
+      '整体状态',
+      '可用上游',
+    ])
+    expect(items.filter((i) => i.group === 'runtime')).toHaveLength(6)
+  })
+
+  test('status 未加载时分组也完整', () => {
+    const items = deriveGatewaySummary(null, null)
+    expect(items.filter((i) => i.group === 'health')).toHaveLength(2)
+    expect(items.filter((i) => i.group === 'runtime')).toHaveLength(6)
+  })
+
+  test('F6: 异常 / 降级 / 未知同时存在时, hint 列出各自的上游名', () => {
+    const items = deriveGatewaySummary(
+      makeStatus(['offline', 'degraded', 'unknown', 'online']),
+      runtime,
+    )
+    expect(pick(items, '整体状态').hint).toBe('异常: u0 ; 降级: u1 ; 未知: u2')
+  })
+
+  test('F6: 全部健康时没有 hint', () => {
+    const items = deriveGatewaySummary(makeStatus(['online', 'online']), runtime)
+    expect(pick(items, '整体状态').hint).toBeUndefined()
+  })
+
+  test('F6: 已禁用的上游不进 hint', () => {
+    const items = deriveGatewaySummary(
+      makeStatus(['online', 'offline'], [true, false]),
+      runtime,
+    )
+    expect(pick(items, '整体状态').hint).toBeUndefined()
+  })
+
+  test('M9: 「可用上游」带色点', () => {
+    const items = deriveGatewaySummary(makeStatus(['online']), runtime)
+    expect(pick(items, '可用上游').dot).toBe(true)
+  })
+})
+
+describe('deriveGatewaySummary — F1/F2 冻结态', () => {
+  test('statusFrozen: 上游健康两格去判断色并标「已冻结」, 值保留', () => {
+    const items = deriveGatewaySummary(makeStatus(['online', 'offline']), runtime, {
+      statusFrozen: true,
+    })
+    const overall = pick(items, '整体状态')
+    const usable = pick(items, '可用上游')
+    expect(overall.value).toBe('1 个上游异常')
+    expect(overall.tone).toBeUndefined()
+    expect(overall.note).toBe('已冻结')
+    expect(usable.value).toBe('1 / 2')
+    expect(usable.tone).toBeUndefined()
+    expect(usable.note).toBe('已冻结')
+  })
+
+  test('statusFrozen 不影响运行态格', () => {
+    const items = deriveGatewaySummary(makeStatus(['online']), runtime, {
+      statusFrozen: true,
+    })
+    expect(pick(items, '在途请求').value).toBe('3')
+    expect(pick(items, '在途请求').note).toBeUndefined()
+  })
+
+  test('未冻结时保持原判断色, 无「已冻结」', () => {
+    const items = deriveGatewaySummary(makeStatus(['online', 'offline']), runtime)
+    expect(pick(items, '整体状态').tone).toBe('bad')
+    expect(pick(items, '整体状态').note).toBeUndefined()
+  })
+})
+
+describe('deriveGatewayFreshness — 数据新鲜度', () => {
+  const status = { ...makeStatus(['online']), timestamp: 1000 }
+  const rt: RuntimeStats = { ...runtime, timestamp: 1000 }
+  const base = { status, runtime: rt, autoRefresh: true }
+
+  test('刚更新: 不冻结, 无提示', () => {
+    const f = deriveGatewayFreshness({ ...base, nowSec: 1005 })
+    expect(f.statusAgeSec).toBe(5)
+    expect(f.runtimeAgeSec).toBe(5)
+    expect(f.statusFrozen).toBe(false)
+    expect(f.runtimeFrozen).toBe(false)
+    expect(f.staleNotice).toBeNull()
+  })
+
+  test('恰好等于阈值 (30s) 不算旧, 超过才算', () => {
+    expect(deriveGatewayFreshness({ ...base, nowSec: 1030 }).statusFrozen).toBe(false)
+    expect(deriveGatewayFreshness({ ...base, nowSec: 1031 }).statusFrozen).toBe(true)
+  })
+
+  test('F2: 超期未更新且无报错 → 冻结 + 提示秒数', () => {
+    const f = deriveGatewayFreshness({ ...base, nowSec: 1031 })
+    expect(f.statusFrozen).toBe(true)
+    expect(f.runtimeFrozen).toBe(true)
+    expect(f.staleNotice).toBe('上游健康已 31 秒未更新 · 运行态已 31 秒未更新')
+  })
+
+  test('F2: 两个来源只有一个变旧时只提示那一个', () => {
+    const f = deriveGatewayFreshness({
+      ...base,
+      runtime: { ...rt, timestamp: 990 },
+      status: { ...status, timestamp: 1020 },
+      nowSec: 1031,
+    })
+    expect(f.statusFrozen).toBe(false)
+    expect(f.runtimeFrozen).toBe(true)
+    expect(f.staleNotice).toBe('运行态已 41 秒未更新')
+  })
+
+  test('自动刷新关闭时不报变旧 (数据本来就不会自己更新)', () => {
+    const f = deriveGatewayFreshness({ ...base, autoRefresh: false, nowSec: 2000 })
+    expect(f.statusFrozen).toBe(false)
+    expect(f.runtimeFrozen).toBe(false)
+    expect(f.staleNotice).toBeNull()
+  })
+
+  test('F1: 通道报错 → 冻结, 但不重复给变旧提示 (错误条已说明)', () => {
+    const f = deriveGatewayFreshness({
+      ...base,
+      nowSec: 1500,
+      statusError: '刷新失败',
+    })
+    expect(f.statusFrozen).toBe(true)
+    expect(f.runtimeFrozen).toBe(true)
+    expect(f.staleNotice).toBe('运行态已 500 秒未更新')
+  })
+
+  test('两个通道都报错 → 冻结且无变旧提示', () => {
+    const f = deriveGatewayFreshness({
+      ...base,
+      nowSec: 1500,
+      statusError: 'a',
+      runtimeError: 'b',
+    })
+    expect(f.statusFrozen).toBe(true)
+    expect(f.runtimeFrozen).toBe(true)
+    expect(f.staleNotice).toBeNull()
+  })
+
+  test('从未加载 (timestamp 缺失): 年龄为 null, 不误报变旧', () => {
+    const f = deriveGatewayFreshness({
+      status: null,
+      runtime: null,
+      nowSec: 1000,
+      autoRefresh: true,
+    })
+    expect(f.statusAgeSec).toBeNull()
+    expect(f.runtimeAgeSec).toBeNull()
+    expect(f.statusFrozen).toBe(false)
+    expect(f.staleNotice).toBeNull()
+  })
+
+  test('时钟回拨 (now < timestamp) 年龄取 0, 不出现负数', () => {
+    const f = deriveGatewayFreshness({ ...base, nowSec: 900 })
+    expect(f.statusAgeSec).toBe(0)
   })
 })

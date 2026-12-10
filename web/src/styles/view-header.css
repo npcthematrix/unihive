@@ -47,7 +47,7 @@
   scrollbar-color: rgba(100, 116, 139, 0.4) transparent;
 }
 
-/* 卡片自身承担滚动时 (MCP APIs / MCP 浏览器) 不留槽位:
+/* 卡片自身承担滚动时 (MCP APIs) 不留槽位:
    槽位在卡片内距之外再挤 15px, 会让表格左右不居中。 */
 .panel-card.view-body {
   scrollbar-gutter: auto;

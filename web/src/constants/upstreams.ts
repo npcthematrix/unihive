@@ -14,6 +14,7 @@ export const UPSTREAM_DISPLAY_NAME: Record<string, string> = {
   fuyao_fund: '同花顺 Fuyao fund',
   omni: 'OMNIDATA 本地库',
   thsdk: 'THSDK 本地终端',
+  cfquant: 'CFQuant 本地服务',
 }
 
 /** 上游展示名; 未收录回退 id 本身。 */

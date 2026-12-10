@@ -55,10 +55,14 @@ export interface ErrorListResponse {
   history_available: boolean
   /** 内存环形缓冲上限 (后端 _MEMORY_MAXLEN, 供前端展示)。 */
   memory_cap: number
-  /** 触发批量写 SQLite 的阈值 (后端 _FLUSH_THRESHOLD)。 */
+  /** 触发后台批量写 SQLite 的阈值 (后端 _FLUSH_THRESHOLD)。 */
   flush_threshold: number
   /** SQLite 库内上限 (后端 _DB_MAX_ROWS, LRU 淘汰)。 */
   db_cap: number
+  /**
+   * 可筛选的工具名全集 (内存 + history 时含库内)。旧后端无此字段, 调用方按空数组兜底。
+   */
+  tools?: string[]
   timestamp: number
 }
 
@@ -66,17 +70,27 @@ export interface GetErrorsOptions {
   limit?: number
   /** true = SQLite 历史 + 内存近期合并; false = 仅内存近期。 */
   history?: boolean
+  /** 服务端按工具名精确筛选。 */
+  tool?: string
+  /** 服务端按错误类别精确筛选。 */
+  kind?: string
+  /** 取消在途请求 (切换筛选 / 卸载时)。 */
+  signal?: AbortSignal
 }
 
 /** GET /api/errors — 拉取 MCP 工具调用错误记录。 */
 export async function getErrors(
   opts: GetErrorsOptions = {},
 ): Promise<ErrorListResponse> {
+  const params: Record<string, string | number> = {
+    limit: opts.limit ?? 50,
+    history: opts.history ? 'true' : 'false',
+  }
+  if (opts.tool) params.tool = opts.tool
+  if (opts.kind) params.kind = opts.kind
   const { data } = await http.get<ErrorListResponse>('/api/errors', {
-    params: {
-      limit: opts.limit ?? 50,
-      history: opts.history ? 'true' : 'false',
-    },
+    params,
+    signal: opts.signal,
   })
   return data
 }

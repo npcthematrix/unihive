@@ -59,6 +59,9 @@ $StderrLog      = Join-Path $LogDir 'gateway_stderr.log'
 # 自己控制启动时机冲突)。与 run_gateway_detached.ps1 内的同名函数定义保持
 # 一致, 任何一方路径解析逻辑变更需同步另一处。
 function Local-Resolve-UnihiveExe {
+    # 优先用仓库自己的 .venv, 避免被 PATH / 全局 Python313 的 unihive.exe 抢先
+    $venvExe = Join-Path (Split-Path -Parent $PSScriptRoot) '.venv\Scripts\unihive.exe'
+    if (Test-Path $venvExe) { return $venvExe }
     $cmd = Get-Command unihive -ErrorAction SilentlyContinue
     if ($cmd -and (Test-Path $cmd.Source)) { return $cmd.Source }
     $fallback = 'C:\Users\admin\AppData\Local\Programs\Python\Python313\Scripts\unihive.exe'

@@ -211,6 +211,25 @@ upstreams:
       - news
       - watchlist
 
+  cfquant:
+    enabled: true
+    description: "CFQuant 本地 REST 服务 (QMT 桥接): 行情/财务/账户/交易, 端点: http://127.0.0.1:8765"
+    type: "cfquant"
+    base_url: "http://127.0.0.1:8765"
+    # 受限 Key 建议单独创建, 只授予查询 (以及确实需要的交易) 权限。
+    # 空值不阻断启动; 受限接口会在调用期返回 401, 由控制台提示补 Key。
+    api_key: "${CFQUANT_API_KEY}"
+    # 账号绑定写在这里, 由客户端注入, 不作为工具参数暴露。
+    account_id: "8315946"
+    account_type: "STOCK"
+    bridge_id: "default"
+    timeout_seconds: 15
+    capabilities:
+      - market_data
+      - financials
+      - account
+      - trading
+
 # Gateway 全局性能配置
 gateway:
   per_upstream_timeout: 10  # 单个上游调用超时，防止卡死 fallback 链

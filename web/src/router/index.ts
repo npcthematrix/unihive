@@ -51,10 +51,16 @@ const routes: RouteRecordRaw[] = [
         meta: { title: 'OMNI板块管理' },
       },
       {
-        path: 'mcp-browser',
-        name: 'mcp-browser',
-        component: () => import('@/views/McpBrowserView.vue'),
-        meta: { title: 'MCP 浏览器' },
+        path: 'tdx-strategies',
+        name: 'tdx-strategies',
+        component: () => import('@/views/StrategyView.vue'),
+        meta: { title: 'TQ量化策略管理' },
+      },
+      {
+        path: 'lumi-broker',
+        name: 'lumi-broker',
+        component: () => import('@/views/LumiBrokerView.vue'),
+        meta: { title: 'LUMI助手' },
       },
       {
         path: 'guides',

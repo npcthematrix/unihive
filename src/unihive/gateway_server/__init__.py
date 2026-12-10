@@ -52,12 +52,14 @@ from ._helpers import (  # noqa: F401
     coerce_int_field,
 )
 from .cached_calls import CachedExecutionMixin
+from .cfquant import CfquantMixin
 from .config_edits import ConfigEditsMixin
 from .config_upgrade import ConfigUpgradeMixin
 from .hot_toggle import HotToggleMixin
 from .http import HttpServeMixin
 from .lifecycle import LifecycleMixin
 from .mcp_tools import McpToolsMixin
+from .strategies import StrategyMixin
 from .upstreams import UpstreamControlMixin
 
 
@@ -68,6 +70,8 @@ class GatewayServer(
     HotToggleMixin,
     ConfigEditsMixin,
     ConfigUpgradeMixin,
+    CfquantMixin,
+    StrategyMixin,
     CachedExecutionMixin,
     McpToolsMixin,
 ):

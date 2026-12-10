@@ -81,3 +81,14 @@ export function syncHint(phase: SyncPhase, timeoutMin: number, pollSec: number):
       return ''
   }
 }
+
+/**
+ * 「数据源=全部」下的作用域提示: 同花顺只有行业/概念板块
+ * (后端 FUYAO_BOARD_TYPES), 选风格/地域时实际只有 TDX 会同步。
+ * 后端已按源裁剪并不再计为失败, 这里提前把范围讲清楚。
+ */
+export function sourceScopeHint(source: string, boardType: string): string {
+  if (source !== 'all') return ''
+  if (boardType !== 'style' && boardType !== 'region') return ''
+  return '同花顺不提供风格/地域板块, 本次将只同步 TDX-QUANT。'
+}

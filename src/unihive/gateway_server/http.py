@@ -5,6 +5,7 @@
 """
 import asyncio
 import ipaddress
+import os
 import logging
 import re
 import socket
@@ -175,6 +176,14 @@ _CONSOLE_CSP = (
 )
 
 
+def _console_frame_ancestors() -> str:
+    """允许嵌入的来源; 默认 none。通配一律忽略, 防止控制台被任意页面嵌套。"""
+    raw = (os.environ.get("UNIHIVE_CONSOLE_FRAME_ANCESTORS") or "").strip()
+    if not raw or raw == "none" or "*" in raw:
+        return "'none'"
+    return raw
+
+
 def _console_index_response(html: bytes) -> Response:
     """console.html 外壳响应: 必须 no-cache, 并带 CSP / 防嵌套头。
 
@@ -182,17 +191,19 @@ def _console_index_response(html: bytes) -> Response:
     若浏览器缓存旧 HTML, 其引用的旧 hash chunk 已被删除 → 白屏。
     chunk 本身 (/static/assets/*) 走 immutable 长缓存。
     """
-    return Response(
-        html,
-        media_type="text/html",
-        headers={
-            "Cache-Control": "no-cache",
-            "Content-Security-Policy": _CONSOLE_CSP,
-            "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "DENY",
-            "Referrer-Policy": "strict-origin-when-cross-origin",
-        },
-    )
+    ancestors = _console_frame_ancestors()
+    headers = {
+        "Cache-Control": "no-cache",
+        "Content-Security-Policy": _CONSOLE_CSP.replace(
+            "frame-ancestors 'none';", f"frame-ancestors {ancestors};"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+    }
+    # 放行嵌入时不能再下发 DENY, 否则 X-Frame-Options 会先于 CSP 生效。
+    if ancestors == "'none'":
+        headers["X-Frame-Options"] = "DENY"
+    return Response(html, media_type="text/html", headers=headers)
 
 
 class ImmutableHashedAssets:
@@ -321,8 +332,18 @@ class HttpServeMixin:
                     Route("/", _index_route),
                     Route("/console.html", _index_route),
                     Route("/api/status", status_api),
+                    # 2026-11-25: 优雅关停入口 (仅回环), stop_gateway.ps1 用
+                    # 它替代 taskkill, 保证 tqcenter 的 CloseConnect 跑到。
+                    Route(
+                        "/api/gateway/shutdown",
+                        _ca.gateway_shutdown_api,
+                        methods=["POST"],
+                    ),
                     *_ca.build_omni_routes(),
-                    *_ca.build_mcp_browser_routes(),
+                    # 2026-11-26: 问句转交本机 HERMES, 由 agent-desktop 操作 LUMI
+                    *_ca.build_lumi_routes(),
+                    # 2026-11-25: 本地 TDX 策略进程管理 (启停/日志)
+                    *_ca.build_strategy_routes(),
                     Route("/api/upstreams/{name}/metrics", _ca.upstream_metrics_api),
                     *_ca.build_cache_routes(),
                     *_ca.build_error_routes(),
@@ -418,6 +439,14 @@ class HttpServeMixin:
         # health_task / upstreams / cache 全部泄漏。
         try:
             _precheck_bind(host, port)
-            await uvicorn.Server(config).serve()
+            # 保留 Server 句柄: /api/gateway/shutdown 靠 should_exit 让 uvicorn
+            # 自己退出, 再走下面的 finally stop() —— 这样各 client.close() /
+            # tqcenter CloseConnect 才会执行 (taskkill 会全部跳过)。
+            _uvicorn = uvicorn.Server(config)
+            self._uvicorn_server = _uvicorn
+            try:
+                await _uvicorn.serve()
+            finally:
+                self._uvicorn_server = None
         finally:
             await self.stop()

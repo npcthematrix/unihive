@@ -1,0 +1,50 @@
+# LUMI BROKER —— 控制台问句 → 本机 HERMES → agent-desktop → 同花顺 LUMI
+#
+# 这条链路依赖三样东西都在本机跑着: HERMES 网关、lumi.exe、agent-desktop。
+# 缺任何一个都不会影响网关启动, 只影响这个页面 (配置读取失败一律退回默认值)。
+
+enabled: true
+
+# 同时只允许一个任务。LUMI 只有一个前台窗口, 并发提问会互相打断。
+concurrency: 1
+# 内存里保留的最近任务数 (页面轮询读内存, 历史页读库)。
+keep_jobs: 50
+
+hermes:
+  # 留空 = 依次尝试 UNIHIVE_HERMES_EXE、PATH 上的 hermes、
+  # %LOCALAPPDATA%/hermes/bin/hermes.exe。
+  exe: ""
+  # 单次任务墙钟上限 (秒)。超时只停止页面等待, 不保证网关侧 agent 立刻停手
+  # —— hermes -z 是 WebSocket 客户端, agent 那一轮跑在网关进程里。
+  timeout_sec: 180
+  # 只给终端工具集: 这个任务不需要文件/浏览器/记忆, 少开工具也少烧 token。
+  toolsets: "terminal"
+  # agent 的工作目录。必须是仓库根: 驱动用 `python -m src.unihive.lumi.driver`
+  # 启动, 模块路径相对仓库根解析。配合 --ignore-rules 不会注入 AGENTS.md。
+  workspace: "."
+
+lumi:
+  app: "lumi.exe"
+  # 「新对话」按钮相对**窗口左上角**的偏移。LUMI 侧栏有三个同名按钮, 无障碍
+  # 树里是三胞胎, 语义点击必然 AMBIGUOUS_TARGET, 只能物理点击; 物理点击要
+  # 绝对坐标, 所以运行时用 list-windows 读到的窗口原点加上这个偏移现算。
+  # 窗口移动/换分辨率都不影响; 只有 LUMI 改版改了侧栏布局才需要重标。
+  new_chat_offset: [103, 73]
+  # 提交按钮的无障碍名字。输入框有内容后它才出现在树里。
+  send_text: "发送消息"
+  # 回答完成的信号: 回答区出现这个按钮, 点它再读剪贴板。
+  done_text: "复制 Markdown"
+  # 发送后把焦点还给用户原来的窗口。写输入框和点「新对话」都要求 LUMI 是
+  # 前台窗口, 做不到零占用; 打开这个开关后, 占用从「整个等待期 ~30s」压到
+  # 「发送前的 2-3 秒」, 其余时间焦点都在你原来的窗口。
+  # 前提: LUMI 窗口不能被**完全遮挡** —— Chromium 判定被遮挡后会节流,
+  # 实测回答会卡住不动, 露出一点就正常跑完。
+  restore_focus: true
+
+limits:
+  max_question_chars: 2000
+  # LUMI 的长回答 (带表格) 可能几万字; 超限截断, 不落库失败。
+  max_answer_chars: 100000
+
+storage:
+  db_path: "logs/lumi_broker.db"

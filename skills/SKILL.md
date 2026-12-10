@@ -1019,7 +1019,7 @@ tq.get_trackzs_etf_info(zs_code: str = '') -> List[Dict]
 |Zgb |double | |总股本|
 |Ltgb |double | |流通股本|
 
-### 2.13 `get_pricevol`: 获取价量分布/量价数据
+### 2.13 获取价量分布数据 `get_pricevol`
 
 **参数说明：**
 
@@ -1035,7 +1035,7 @@ tq.get_trackzs_etf_info(zs_code: str = '') -> List[Dict]
 |Now			|Y	|str	|现价|
 |Volume			|Y	|str	|成交量|
 
-### 2.14 `get_match_stkinfo`: 按名称/拼音/代码模糊查证券
+### 2.14 按名称/拼音/代码模糊查证券 `get_match_stkinfo`
 
 **参数说明：**
 
@@ -1761,7 +1761,7 @@ tq.get_subscribe_hq_stock_list() -> List
 
 ## 六、下载文件接口
 
-### `download_file`
+### 下载通达信数据文件 `download_file`
 
 ```python
 tq.download_file(
@@ -1774,6 +1774,8 @@ tq.download_file(
 下载通达信特定文件数据（十大股东、ETF申赎数据、舆情、综合信息等）。
 文件保存至 `./PYPlugins/data` 目录。
 
+- `stock_code`：目标股票代码；留空时接口回落到 `'688318.SH'`
+- `down_time`：数据时间点，格式 `'YYYYMMDD'` 或 `'YYYYMMDDHHMMSS'`；留空取当前时间
 - `down_type`：`1`=十大股东，`2`=ETF申赎，`3`=舆情，`4`=综合信息
 
 ---
@@ -2077,6 +2079,8 @@ tq.formula_set_data(
 
 在调用公式前设置公式所需的K线数据（须先用 `formula_format_data` 格式化）。
 
+- `stock_code`：单只股票代码，如 `'600519.SH'`；与 `stock_data` 属于同一标的
+- `stock_period`：K线周期，须与 `stock_data` 的周期一致，默认 `'1d'`
 - `stock_data`：`formula_format_data` 格式化后的数据
 - `count`：生效的K线条数，`1 ≤ count ≤ 24000`，且 `len(stock_data) ≥ count`
 - `dividend_type`：`0`=不复权，`1`=前复权，`2`=后复权
@@ -2098,6 +2102,20 @@ tq.formula_set_data_info(
 )
 ```
 
+只声明「哪只股票、哪段区间」，K线由接口自己取，替代 `formula_set_data` 手工塞数据。
+**之后才能调 `formula_zb` / `formula_xg` / `formula_exp`（这一组是单标的调用）。**
+
+**参数说明：**
+
+| 参数 | 必填 | 类型 | 说明 |
+|------|------|------|------|
+| stock_code | N | str | 单只股票代码，如 `'600519.SH'` |
+| stock_period | N | str | K线周期，默认 `'1d'` |
+| start_time | N | str | 开始日期，格式 `'YYYYMMDD'`；`count=0` 时生效 |
+| end_time | N | str | 结束日期，格式 `'YYYYMMDD'`；`count=0` 时生效 |
+| count | N | int | 大于 0 按条数（最多24000）；等于 0 按 start_time/end_time；-1 取全部；-2 无序列数据 |
+| dividend_type | N | int | `0`=不复权，`1`=前复权，`2`=后复权 |
+
 **count 参数：**
 - `>0`：按条数（最多24000条）
 - `=0`：按 start_time/end_time 区间
@@ -2116,7 +2134,13 @@ tq.formula_zb(
     xsflag: int = -1
 ) -> Dict
 ```
+在已设置的K线上下文上计算已保存的指标公式（MA/MACD 这类），返回每条输出线的序列。
 **返回：** `{'Data': {'DIF': [...], 'DEA': [...], ...}, 'ErrorId': '0'}`
+
+**参数说明：**
+- `formula_name`：指标公式名称（区分大小写，须已在通达信公式管理器保存）
+- `formula_arg`：逗号分隔的数字字符串，最多16个参数，如 `'12,26,9'`；公式无参数时留空
+- `xsflag`：精度控制，`-1` 返回默认精度，最大可返回8位小数
 
 #### 调用选股公式 `formula_xg`
 ```python
@@ -2125,7 +2149,12 @@ tq.formula_xg(
     formula_arg: str = ''
 ) -> Dict
 ```
+在已设置的K线上下文上计算已保存的条件选股公式，返回 `0/1` 信号序列。
 **返回：** `{'Data': {'UP3': ['0', '1', ...], ...}, 'ErrorId': '0'}`
+
+**参数说明：**
+- `formula_name`：选股公式名称（区分大小写，须已在通达信公式管理器保存）
+- `formula_arg`：逗号分隔的数字字符串，最多16个参数；公式无参数时留空
 
 #### 调用表达式公式 `formula_exp`
 ```python
@@ -2134,6 +2163,7 @@ tq.formula_exp(
     formula_arg: str = ''
 ) -> Dict
 ```
+在已设置的K线上下文上计算已保存的专家系统公式（ENTERLONG/EXITLONG 这类买卖信号）。
 
 **参数说明：**
 - `formula_name`：公式名称（区分大小写）
@@ -2227,6 +2257,22 @@ tq.formula_process_mul_zb(
 
 对多只股票批量调用通达信指标公式，参数含义同 `formula_process_mul_xg`，额外支持 `xsflag` 精度控制。
 
+**参数说明：**
+
+| 参数 | 必填 | 类型 | 说明 |
+|------|------|------|------|
+| formula_name | Y | str | 指标公式名称（区分大小写，须已保存） |
+| formula_arg | N | str | 公式参数字符串，如 `'12,26,9'` |
+| xsflag | N | int | 小数位控制，`-1` 用公式默认精度 |
+| return_count | N | int | 每只股票返回结果数量 |
+| return_date | N | bool | 是否返回日期 |
+| stock_list | Y | List[str] | 股票代码列表 |
+| stock_period | N | str | K线周期，默认 `'1d'` |
+| start_time | N | str | 开始日期 |
+| end_time | N | str | 结束日期 |
+| count | N | int | K线数量 |
+| dividend_type | N | int | 复权类型 |
+
 **返回值格式（`return_date=True` 时）：**
 ```python
 {'000001.SZ': {'DIF': [{'Date': '20260203', 'Value': '0.12'}, ...],
@@ -2234,7 +2280,7 @@ tq.formula_process_mul_zb(
  'ErrorId': '0'}
 ```
 
-### 9.8 `formula_process_mul_exp`: 批量专家公式
+### 9.8 批量调用专家系统公式 `formula_process_mul_exp`
 
 **参数说明：**
 
@@ -2260,7 +2306,7 @@ tq.formula_process_mul_zb(
 | Date | str | 日期，若返回 |
 | Value | Object | 批量选股结果 |
 
-### 9.9 `formula_get_all`: 获取公式列表
+### 9.9 获取公式列表 `formula_get_all`
 
 **参数说明：**
 
@@ -2276,7 +2322,7 @@ tq.formula_process_mul_zb(
 |acName	|str	|公式名称|
 |isSys	|int	|是否为系统公式|
 
-### 9.10 `formula_get_info`: 获取公式详情
+### 9.10 获取公式详情 `formula_get_info`
 
 **参数说明：**
 
@@ -2301,6 +2347,89 @@ tq.formula_process_mul_zb(
 |LineNum		|int	|出参数量|
 |Line			|Set	|公式出参参数|
 |LineName	|Set	|公式出参名称|
+
+---
+
+### 9.11 直接执行临时公式源码 `formula_by_src` ⭐推荐
+
+```python
+tq.formula_by_src(
+    formula_src: str,
+    stock_list: List[str],
+    stock_period: str = '1d',
+    start_time: str = '',
+    end_time: str = '',
+    count: int = 0,
+    return_count: int = 1,
+    return_date: bool = False,
+    xsflag: int = -1,
+    dividend_type: int = 0,
+    formula_type: int = 0
+) -> Dict
+```
+
+把公式源码直接当参数传进来算，不用先在公式管理器里保存、也不用 `formula_set_data_info` 设上下文。
+一次性算个 MA/MACD、临时写个选股条件时优先用它；股票池批量计算由接口内部自动分页合并，不需要自己切片。
+
+**参数说明：**
+
+| 参数 | 必填 | 类型 | 说明 |
+|------|------|------|------|
+| formula_src | Y | str | 通达信公式源码，多条语句用分号分隔，如 `'MA5:MA(C,5);MA10:MA(C,10);'`；不能为空 |
+| stock_list | Y | List[str] | 股票代码列表，如 `['000001.SZ', '600519.SH']` |
+| stock_period | N | str | K线周期，默认 `'1d'`；取值同 `get_market_data` 的 period |
+| start_time | N | str | 开始日期，格式 `'YYYYMMDD'`；`count<=0` 时生效 |
+| end_time | N | str | 结束日期，格式 `'YYYYMMDD'`；`count<=0` 时生效 |
+| count | N | int | K线条数。大于 0 取最近 n 条；等于 0 且未给起止日期时取全部；-1 取全部；-2 无序列数据 |
+| return_count | N | int | 每条输出线返回最近多少个值，默认 `1` |
+| return_date | N | bool | `True` 时每个值带上日期，默认 `False` |
+| xsflag | N | int | 小数位控制，`-1` 用公式默认精度，最大 8 位 |
+| dividend_type | N | int | `0`=不复权，`1`=前复权，`2`=后复权 |
+| formula_type | N | int | `0`=按技术指标公式解析（默认），`1`=按条件选股公式解析 |
+
+**返回值：** `{股票代码: {输出线名: [值, ...]}, 'ErrorId': '0'}`；`return_date=True` 时值为
+`[{'Date': '20260203', 'Value': '...'}, ...]`。结构与 `formula_process_mul_xg` 一致。
+
+**注意：** `count` 太小会让依赖长回溯的公式（如 `MA(C,250)`）结果偏少或为空，按公式最大回溯长度给足。
+
+---
+
+### 9.12 从文件执行临时公式 `formula_by_file`
+
+```python
+tq.formula_by_file(
+    formula_file: str,
+    stock_list: List[str],
+    stock_period: str = '1d',
+    start_time: str = '',
+    end_time: str = '',
+    count: int = 0,
+    return_count: int = 1,
+    return_date: bool = False,
+    xsflag: int = -1,
+    dividend_type: int = 0,
+    formula_type: int = 0
+) -> Dict
+```
+
+从本地文本文件读取公式源码后批量执行，参数与返回值和 `formula_by_src` 完全一致。
+公式较长（几十行、MCP 入参不方便携带）或需要版本管理时用它；文件由调用方自己保证存在且为 UTF-8 文本。
+
+**参数说明：**
+
+| 参数 | 必填 | 类型 | 说明 |
+|------|------|------|------|
+| formula_file | Y | str | 公式源码文件的路径，不能为空 |
+| stock_list | Y | List[str] | 股票代码列表 |
+| stock_period | N | str | K线周期，默认 `'1d'` |
+| start_time | N | str | 开始日期，格式 `'YYYYMMDD'` |
+| end_time | N | str | 结束日期，格式 `'YYYYMMDD'` |
+| count | N | int | K线条数，语义同 `formula_by_src` |
+| return_count | N | int | 每条输出线返回最近多少个值 |
+| return_date | N | bool | 是否给每个值带上日期 |
+| xsflag | N | int | 小数位控制 |
+| dividend_type | N | int | `0`=不复权，`1`=前复权，`2`=后复权 |
+| formula_type | N | int | `0`=技术指标公式，`1`=条件选股公式 |
 
 ---
 

@@ -31,7 +31,19 @@
 
     <!-- 结果区 -->
     <div v-loading="loading" class="results-wrap">
-      <div v-if="loadError" class="feedback feedback-error">
+      <!-- 失败但仍有上次结果: 保留表格, 只在上方加条幅 (与 StatsPanel 一致)。
+           整块替换会把用户正在看的列表和分页一起清掉。 -->
+      <div
+        v-if="loadError && sectors.length"
+        class="feedback feedback-error feedback-banner"
+      >
+        <span class="status-icon status-icon-error" aria-hidden="true">✕</span>
+        查询异常: {{ loadError }}
+        <span class="feedback-meta">以下为上次结果</span>
+        <el-button size="small" text type="primary" @click="onSearch">重试</el-button>
+      </div>
+
+      <div v-if="loadError && !sectors.length" class="feedback feedback-error">
         <span class="status-icon status-icon-error" aria-hidden="true">✕</span>
         查询异常: {{ loadError }}
         <el-button size="small" text type="primary" @click="onSearch">重试</el-button>
@@ -399,6 +411,12 @@ defineExpose({
   background: var(--el-color-danger-light-9, #fef0f0);
   color: var(--el-color-danger, #f56c6c);
   border: 1px solid var(--el-color-danger-light-7, #fbc4c4);
+}
+
+/* 有旧结果时降级为条幅: 高度压到一行, 别把表格挤到首屏外 */
+.feedback-banner {
+  padding: 8px 12px;
+  margin-bottom: 10px;
 }
 
 .feedback-meta {

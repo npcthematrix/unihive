@@ -110,11 +110,23 @@ function maxActiveOf(layers: Layer[]): number {
  * F6: 只有能上报排队的层才输出「排队」—— 闸门层与 THSDK 的 executor 队列
  * 结构性为 0, 打印「0 排队」是伪精确, 会掩盖真正缺失的指标。
  */
-function busySummary(layers: Layer[], withWaiters: boolean): string {
-  const active = maxActiveOf(layers)
+/**
+ * 一个组件的积压: 排队 (线程池内) 与等待 (闸门/限频锁外) 是不同请求, 分开计。
+ * hasQueued=false 表示没有任何层能上报排队 (此时 queued 恒为 0, 不应打印「0 排队」)。
+ * 摘要 (busySummary) 与「并发」标签徽标 (pipelineBadge) 共用这一处口径。
+ */
+function backlogOf(layers: Layer[]): { hasQueued: boolean; queued: number; waiters: number } {
   const hasQueued = layers.some((l) => l.queued != null)
-  const queued = hasQueued ? sumOf(layers, 'queued') : 0
-  const waiters = withWaiters ? sumOf(layers, 'waiters') : 0
+  return {
+    hasQueued,
+    queued: hasQueued ? sumOf(layers, 'queued') : 0,
+    waiters: sumOf(layers, 'waiters'),
+  }
+}
+
+function busySummary(layers: Layer[]): string {
+  const active = maxActiveOf(layers)
+  const { hasQueued, queued, waiters } = backlogOf(layers)
   if (active + queued + waiters === 0) return '空闲'
   const parts = [`${active} 执行`]
   if (hasQueued) parts.push(`${queued} 排队`)
@@ -149,7 +161,7 @@ export function buildMootdx(m: UpstreamMetrics | null): Pipeline {
     upstreamKey: 'mootdx2',
     isPrimary: true,
     layers,
-    summary: empty ? empty.summary : busySummary(layers, true),
+    summary: empty ? empty.summary : busySummary(layers),
     note: empty?.note,
     // L5: 「未采样」(props 还没到) 是首屏瞬态, 不是异常 —— 只有后端有响应
     // 却没上报池/闸门快照 (指标未加载) 才值得告警色。
@@ -228,7 +240,7 @@ export function buildTdxQuant(tdq: UpstreamMetrics | null): Pipeline {
     component: 'TDX 量化终端',
     upstreamKey: 'tdx_quant',
     layers,
-    summary: empty ? empty.summary : busySummary(layers, true),
+    summary: empty ? empty.summary : busySummary(layers),
     // 排空/冷却比"单实例说明"更紧急, 优先展示
     note: empty ? empty.note : state.note ?? tdxQuantNote(nInst),
     // L5: 同 MooTDX2 —— 未采样是瞬态, 只有指标未加载才用告警色。
@@ -248,7 +260,7 @@ export function buildThsdk(t: ThsdkMetrics | null): Pipeline {
     return {
       ...base,
       summary: '熔断中',
-      note: `${t.cb_cooldown_remaining_sec ?? 0}s 后自动探活`,
+      note: `${Math.ceil(Number(t.cb_cooldown_remaining_sec ?? 0))}s 后自动探活`,
       noteTone: 'warn',
     }
   }
@@ -256,7 +268,7 @@ export function buildThsdk(t: ThsdkMetrics | null): Pipeline {
     return { ...base, summary: '半开探活', note: '探针执行中', noteTone: 'warn' }
   }
   if (t?.throttle_remaining_sec && t.throttle_remaining_sec > 0) {
-    return { ...base, summary: '限频冷却', note: `剩 ${t.throttle_remaining_sec}s`, noteTone: 'warn' }
+    return { ...base, summary: '限频冷却', note: `剩 ${Math.ceil(t.throttle_remaining_sec)}s`, noteTone: 'warn' }
   }
   if (!layers.length) {
     const empty = emptySummary(t != null)
@@ -269,7 +281,7 @@ export function buildThsdk(t: ThsdkMetrics | null): Pipeline {
     }
   }
   // F1: waiters 来自限频锁, 是 THSDK 唯一可信的积压信号。
-  return { ...base, summary: busySummary(layers, true) }
+  return { ...base, summary: busySummary(layers) }
 }
 
 /**
@@ -291,6 +303,41 @@ export function disabledPipeline(
     note: '该上游已在配置中关闭, 不提供运行时指标',
     disabled: true,
   }
+}
+
+/** 占用率达到该百分比即视为接近满载 (进度条与数字共用)。 */
+export const HOT_ACTIVE_PCT = 90
+
+/** 接近满载或已有排队 → 告警态; 条形与数字共用, 避免两处语义不一致。 */
+export function isHotLayer(layer: Layer): boolean {
+  return layer.activePct >= HOT_ACTIVE_PCT || (layer.queued ?? 0) > 0
+}
+
+export interface PipelineBadge {
+  /** 各组件线程池内排队之和 (仅统计能上报排队的层)。 */
+  queued: number
+  /** 各组件闸门/限频锁外等待之和。 */
+  waiters: number
+  /** 处于告警说明态的组件数 (熔断/限频冷却/排空/指标未加载)。 */
+  alerts: number
+}
+
+/**
+ * 「并发」标签徽标口径: 直接汇总 buildPipelines 的结果, 与面板每张卡的摘要同源。
+ * 停用上游的 layers 为空, 自然不计入; THSDK 的 executor 排队不可信 (queued=null), 也不计入。
+ */
+export function pipelineBadge(pipelines: Pipeline[]): PipelineBadge {
+  return pipelines.reduce<PipelineBadge>(
+    (acc, p) => {
+      const { queued, waiters } = backlogOf(p.layers)
+      return {
+        queued: acc.queued + queued,
+        waiters: acc.waiters + waiters,
+        alerts: acc.alerts + (p.noteTone === 'warn' ? 1 : 0),
+      }
+    },
+    { queued: 0, waiters: 0, alerts: 0 },
+  )
 }
 
 export function buildPipelines(src: PipelineSources): Pipeline[] {

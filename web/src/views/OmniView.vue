@@ -90,8 +90,11 @@
           ref="syncPanelRef"
           :recent-logs="recentLogs"
           :loading="loading"
+          :load-error="loadError"
           @synced="onSyncCompleted"
+          @finished="onSyncFinished"
           @poll="onPoll"
+          @reload="loadStats(true)"
         />
       </section>
     </div>
@@ -219,6 +222,8 @@ async function refreshAll() {
 type QueryTrigger = 'user' | 'page' | 'refresh'
 
 let queryAbort: AbortController | null = null
+/** 上一次成功查询的请求指纹: 失败时据此判断旧结果是否仍对应当前条件。 */
+let lastSuccessKey: string | null = null
 
 /** 从 queryFilters 构建请求参数 (空值不发送, 后端零值不会干扰默认行为)。 */
 function buildParams(page: number): OmniQueryParams {
@@ -240,8 +245,9 @@ async function runQuery(page: number, trigger: QueryTrigger) {
   const ac = new AbortController()
   queryAbort = ac
   queryLoading.value = true
+  const params = buildParams(page)
+  const key = JSON.stringify(params)
   try {
-    const params = buildParams(page)
     // 只有用户主动搜索才算"已搜索" — 翻页/顶栏刷新不算, refreshAll 已守门
     if (trigger === 'user') hasSearched.value = true
     const d = await queryOmniSectors(params, ac.signal)
@@ -249,11 +255,14 @@ async function runQuery(page: number, trigger: QueryTrigger) {
     // 后端业务失败是 HTTP 200 + {status:'failed',message}，需显式提示而非空表。
     if (d?.status === 'failed') {
       queryError.value = d.message || '查询失败'
-      sectors.value = []
+      // 条件没变 (重试/刷新同一页) 时保留旧结果, 只加条幅 —— 与 StatsPanel
+      // 一致; 条件已变则清空, 否则新条件的描述会挂在旧数据上。
+      if (lastSuccessKey !== key) sectors.value = []
       return
     }
     // 后端偶发返回 null (历史缩进 bug 修复前已有, 留兜底避免 .sectors 读取崩溃)。
     sectors.value = d?.sectors || []
+    lastSuccessKey = key
     const tc = d?.total_count
     totalCount.value = typeof tc === 'number' ? tc : (d?.total ?? sectors.value.length)
     queryPage.value = d?.page ?? page
@@ -269,6 +278,8 @@ async function runQuery(page: number, trigger: QueryTrigger) {
   } catch (e) {
     if (isCanceledError(e)) return
     queryError.value = errorMessage(e, '查询失败')
+    // 同失败分支: 条件变了才清空, 刷新失败保留用户正在看的结果。
+    if (lastSuccessKey !== key) sectors.value = []
   } finally {
     // 归属守卫: 被新请求取代的陈旧请求落地时, 不得清掉新请求的 loading/abort
     if (queryAbort === ac) {
@@ -294,8 +305,18 @@ function onPageChange(page: number) {
 // ===== sync =====
 
 async function onSyncCompleted() {
-  // 同步完成后立即拉一次最新 stats (sync tab + stats tab 都拿到新数据)
-  await loadStats(true)
+  // 同步会新增/删除板块, 统计与「已搜索过」的查询结果都会过期。走与顶栏
+  // 「立即刷新」同一条路径: 否则用户切回查询页看到的仍是同步前的列表和
+  // total_count, 且没有任何过期提示。
+  await refreshAll()
+}
+
+/**
+ * 轮询判定同步结束 (接管外部任务 / 中止后等待收敛)。
+ * stats 已由 poll 事件落盘, 这里只补刷查询页, 不再重复 GET /api/omni。
+ */
+function onSyncFinished(): void {
+  if (hasSearched.value) void runQuery(queryPage.value, 'refresh')
 }
 
 /** 轮询已带回 payload: 直接落盘, 不再重复 GET, 也不点亮顶栏 loading。 */

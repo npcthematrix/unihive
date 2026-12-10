@@ -69,3 +69,19 @@ class TestClassifyException:
     def test_generic_exception_falls_back_to_unknown(self):
         err = classify_exception(ValueError("boom"))
         assert err.error_type == TdxQuantErrorType.UNKNOWN
+
+
+class TestSubprocessPipeErrors:
+    """多实例模式: 子进程被 DLL 打崩 / 已退出时的管道异常要算链路故障。
+
+    以前落 UNKNOWN → call_tool 不计数、不重连, 反复崩溃的实例永远不熔断。
+    """
+
+    def test_eof_classifies_as_unavailable(self):
+        err = classify_exception(EOFError())
+        assert err.error_type == TdxQuantErrorType.UPSTREAM_UNAVAILABLE
+        assert err.recoverable is True
+
+    def test_broken_pipe_classifies_as_unavailable(self):
+        err = classify_exception(BrokenPipeError(32, "Broken pipe"))
+        assert err.error_type == TdxQuantErrorType.UPSTREAM_UNAVAILABLE

@@ -328,6 +328,7 @@ async function onSave(): Promise<void> {
         + '通过后立即热重注册 (无需重启); 校验失败则完全不生效。确认继续?',
         '契约层变更强确认',
         {
+          customClass: 'cfg-confirm-box',
           confirmButtonText: '确认保存并重注册',
           cancelButtonText: '取消',
           type: 'warning',

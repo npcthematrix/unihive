@@ -45,7 +45,7 @@
       />
 
       <MiniStat label="当前 size" :value="sizeText" :hint="sizeHint" />
-      <MiniStat label="TTL" :value="ttlText" hint="到次日 9:00" />
+      <MiniStat label="TTL" :value="ttlText" hint="距过期剩余" />
       <MiniStat label="L1 请求数" :value="l1RequestsText" hint="命中 + 未命中" />
       <MiniStat label="剩余容量" :value="remainingText" hint="满后 LRU 淘汰" />
       <MiniStat
@@ -101,7 +101,7 @@
         <div class="kv-key">value 形状</div>
         <div class="kv-val"><code>list[dict]</code> — get_daily_sync 原始 records</div>
         <div class="kv-key">过期策略</div>
-        <div class="kv-val">当日有效，次日 9:00 自动过期，避免陈旧行情</div>
+        <div class="kv-val">当日有效，到期时刻由后端动态计算 (见上方 TTL 倒计时)，避免陈旧行情</div>
       </div>
     </details>
 
@@ -123,7 +123,6 @@ import {
   countAria,
 } from '@/utils/number'
 import { formatCountdown } from '@/utils/market-session'
-import { POLL_INTERVAL_SEC, TREND_WINDOW_SEC } from '@/constants/time'
 import { useHitRate } from '@/composables/useHitRate'
 import HitRateCard from '@/components/HitRateCard.vue'
 import MiniStat from '@/components/MiniStat.vue'
@@ -138,6 +137,10 @@ const props = defineProps<{
   rateSeries: (number | null)[]
   sizeSeries: (number | null)[]
   resetLoading: boolean
+  /** H2: L1 指标是冻结的旧值 (通道报错 / 超期未更新): 状态去判断色并标「已冻结」。 */
+  frozen?: boolean
+  /** M3: 趋势说明文案, 由视图经 deriveTrendCaption 统一派生 (随自动刷新开关变化)。 */
+  trendCaption: string
 }>()
 
 const emit = defineEmits<{
@@ -147,22 +150,28 @@ const emit = defineEmits<{
 const dailyL1 = computed<L1CacheStats | null>(
   () => props.metrics?.daily_l1 ?? null,
 )
-const hr = useHitRate(toRef(dailyL1))
+// M1: L1 被停用时命中率整体不展示 (与速览条同口径), 不再拿停用前的旧 hits/misses 算比率。
+const l1Disabled = computed(() => dailyL1.value?.enabled === false)
+const hr = useHitRate(toRef(dailyL1), { suppressed: l1Disabled })
 
 // M2: dailyL1 未加载 (null) = 「未知」, enabled===false 才是「停用」。
+// H2: 数据是冻结的旧值时, 去掉「启用」的绿色判断并标「已冻结」, 不拿旧值冒充当前状态。
 const statusText = computed(() => {
   const l1 = dailyL1.value
   if (l1 == null) return '未知'
-  return l1.enabled ? '启用' : '停用'
+  const base = l1.enabled ? '启用' : '停用'
+  return props.frozen ? `${base} · 已冻结` : base
 })
 const statusDotClass = computed(() => {
   const l1 = dailyL1.value
   if (l1 == null) return 'status-unknown'
+  if (props.frozen) return 'status-unknown'
   return l1.enabled ? 'status-online' : 'status-disabled'
 })
 const statusValueClass = computed(() => {
   const l1 = dailyL1.value
   if (l1 == null) return 'unknown'
+  if (props.frozen) return 'frozen'
   return l1.enabled ? 'on' : 'off'
 })
 
@@ -238,13 +247,6 @@ const enabledSlotsText = computed(() => {
 
 const enabledSlotsHint = '日K/板块/异动/指数/搜索/ATR'
 
-// F1: 趋势窗口由常量派生。
-const trendCaption = computed(() => {
-  const minutes = Math.round(TREND_WINDOW_SEC / 60)
-  const window = minutes >= 1 ? `近 ${minutes} 分钟` : `近 ${TREND_WINDOW_SEC} 秒`
-  return `${window} · 每 ${POLL_INTERVAL_SEC}s 采样`
-})
-
 const RATE_DOMAIN: [number, number] = [0, 1]
 const rateCurrent = computed(() => {
   const last = definedPoints(props.rateSeries).at(-1)
@@ -283,10 +285,12 @@ function blockSub(prefix: string, stats?: L1CacheStats): string {
 /* .status-dot 系列 已上提全局 */
 
 /* 状态文字着色: 元素现在直接在本组件模板里 (不再经 MiniStat 的 #value 插槽),
-   故用普通 scoped 规则而非 :slotted。 */
-.card-state.on { color: var(--el-color-success); font-weight: 600; }
-.card-state.off { color: var(--el-text-color-secondary); }
-.card-state.unknown { color: var(--el-text-color-placeholder); }
+   故用普通 scoped 规则而非 :slotted。
+   M2: 文字一律用正文色 (success 绿字在白底仅 ~2.3:1, 不达 AA), 状态由旁边的色点表达。 */
+.card-state.on { color: var(--el-text-color-primary); font-weight: 600; }
+.card-state.off { color: var(--el-text-color-regular); }
+.card-state.unknown,
+.card-state.frozen { color: var(--el-text-color-regular); }
 
 /* 趋势窗口说明: 两行趋势共用一条 */
 .trend-caption {
@@ -341,6 +345,18 @@ function blockSub(prefix: string, stats?: L1CacheStats): string {
 @media (max-width: 768px) {
   .l1-extra-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+/* M4: 窄屏 key 与 value 上下堆叠, 固定 120px 键列会把 value 挤成窄条 */
+@media (max-width: 560px) {
+  .kv-grid {
+    grid-template-columns: 1fr;
+    gap: 2px 0;
+  }
+
+  .kv-val {
+    margin-bottom: 8px;
   }
 }
 </style>

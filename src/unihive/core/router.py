@@ -342,6 +342,10 @@ class Router:
                 if per_upstream_timeout is not None
                 else self._per_upstream_timeout
             )
+            # 上游自带内部预算 (如 TdxQuantClient: call_timeout + 池开销) 时
+            # 以它为准。路由的 wait_for 只做兜底: 先取消会打断客户端自己的
+            # 失败记账/超时重生/槽位释放, 上游卡死时状态永远停在 HEALTHY。
+            timeout = max(timeout, getattr(upstream, "call_budget_sec", 0.0) or 0.0)
             try:
                 result = await asyncio.wait_for(
                     upstream.call_tool(tool_name, params),
@@ -453,10 +457,15 @@ class Router:
             return None  # 兜底走原 chain
 
         hop_start = time.time()
+        # 同 route(): 客户端的内部预算优先, 路由超时只做兜底。
+        proxy_timeout = max(
+            self._per_upstream_timeout,
+            getattr(tdx_client, "call_budget_sec", 0.0) or 0.0,
+        )
         try:
             result = await asyncio.wait_for(
                 tdx_client.call_tool(tdx_tool, tdx_params),
-                timeout=self._per_upstream_timeout,
+                timeout=proxy_timeout,
             )
         except asyncio.TimeoutError:
             logger.warning(

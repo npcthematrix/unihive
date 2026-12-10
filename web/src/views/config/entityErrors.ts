@@ -108,6 +108,10 @@ export function describeEntityEditError(error: unknown): EntityEditErrorInfo {
         status,
       }
     }
+    if (code === 'tool_name_conflict') {
+      // 目录发布时目标工具名已被其他来源占用 — 展示后端 message, 不覆盖。
+      return base('invalid', code, message, status)
+    }
     if (code.startsWith('config_store_unavailable')) {
       return base('store_unavailable', code, message, status)
     }
