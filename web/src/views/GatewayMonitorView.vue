@@ -9,12 +9,12 @@
         <div class="view-actions">
           <span
             class="last-refresh"
-            :class="{ failed: currentLoadError, stale: !currentLoadError && currentAgeSec > STALE_THRESHOLD_SEC }"
-            :title="currentLoadError || undefined"
+            :class="{ failed: loadError, stale: !loadError && ageSec > STALE_THRESHOLD_SEC }"
+            :title="loadError || undefined"
           >
-            {{ currentRefreshLabel }}
+            {{ refreshLabel }}
           </span>
-          <el-button size="small" :icon="Refresh" :loading="currentLoading" @click="refreshCurrentTab">
+          <el-button size="small" :icon="Refresh" :loading="manualLoading" @click="load(true)">
             立即刷新
           </el-button>
           <el-tooltip :content="autoRefreshHint" placement="top" :enterable="false"
@@ -175,17 +175,6 @@
              冻结提示条说明, 不再塞进这里。 -->
         <p class="metric-note">{{ gatewayFreshText }}</p>
         <p class="metric-note">{{ gatewayCadenceText }}</p>
-      </section>
-
-      <section
-        v-show="activeTab === 'tq-processes'"
-        id="monitor-panel-tq-processes"
-        role="tabpanel"
-        tabindex="0"
-        aria-labelledby="monitor-tab-tq-processes"
-      >
-        <TqProcessesPanel ref="tqProcesses" :active="activeTab === 'tq-processes'"
-          :auto-refresh="autoRefresh" :now-sec="nowSec" />
       </section>
 
       <!-- ===== 并发 ===== -->
@@ -378,7 +367,6 @@ import Mootdx2L1Card from '@/components/runtime/Mootdx2L1Card.vue'
 import PipelinePanel from '@/components/runtime/PipelinePanel.vue'
 import { buildPipelines, pipelineBadge } from '@/components/runtime/pipelineLayers'
 import ErrorTrackingPanel from '@/components/runtime/ErrorTrackingPanel.vue'
-import TqProcessesPanel from '@/components/runtime/TqProcessesPanel.vue'
 
 const {
   metrics,
@@ -434,8 +422,7 @@ const session = computed(() => marketSession(new Date(nowSec.value * 1000)))
  */
 const autoRefreshHint = computed(
   () =>
-    `每 ${POLL_INTERVAL_SEC} 秒自动刷新 网关进程 / TQ策略进程 / 并发 / 缓存 / 错误跟踪；`
-    + '「TQ策略进程」仅在该标签可见时轮询，进入时补采一次。'
+    `每 ${POLL_INTERVAL_SEC} 秒自动刷新 网关进程 / 并发 / 缓存 / 错误跟踪；`
     + `「并发」标签另按 ${FAST_POLL_INTERVAL_MS / 1000} 秒快采线程池快照,`
     + '关闭后进入该标签仍会补采一次。'
     + '「上游总览」是手动快照, 请用该标签内的刷新按钮。',
@@ -444,23 +431,13 @@ const autoRefreshHint = computed(
 // ===== 子标签 ↔ URL (?tab=) 双向同步, 参照 OmniView =====
 const route = useRoute()
 const router = useRouter()
-const TAB_KEYS = ['overview', 'gateway', 'tq-processes', 'pipeline', 'cache', 'errors'] as const
+const TAB_KEYS = ['overview', 'gateway', 'pipeline', 'cache', 'errors'] as const
 type MonitorTab = (typeof TAB_KEYS)[number]
 
 // 初始标签从 URL 解析 (支持刷新/分享链接定位), 非法值回退 overview
 const activeTab = ref<MonitorTab>(
   parseHashTab(route.query.tab, TAB_KEYS, 'overview'),
 )
-
-const tqProcesses = ref<InstanceType<typeof TqProcessesPanel> | null>(null)
-const currentLoadError = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.error ?? '' : loadError.value)
-const currentAgeSec = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.ageSec ?? 0 : ageSec.value)
-const currentRefreshLabel = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.refreshLabel ?? '尚未加载' : refreshLabel.value)
-const currentLoading = computed(() => activeTab.value === 'tq-processes' ? tqProcesses.value?.loading ?? false : manualLoading.value)
-async function refreshCurrentTab(): Promise<void> {
-  if (activeTab.value === 'tq-processes') await tqProcesses.value?.refresh()
-  else await load(true)
-}
 
 // 浏览器前进/后退或外部改 query → 同步标签
 watch(
@@ -479,7 +456,6 @@ watch(
 const TAB_TITLES: Record<MonitorTab, string> = {
   overview: '上游总览',
   gateway: '网关进程',
-  'tq-processes': 'TQ策略进程',
   pipeline: '并发',
   cache: '缓存',
   errors: '错误跟踪',

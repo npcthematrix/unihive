@@ -429,7 +429,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--cfg-border, #e2e8f0);
   border-radius: 8px;
   padding: 12px;
-  background: var(--cfg-bg-card, #fff);
+  background: var(--cfg-bg);
 }
 .lb-compose-foot {
   display: flex;
@@ -450,7 +450,7 @@ onBeforeUnmount(() => {
 .lb-result {
   border: 1px solid var(--cfg-border, #e2e8f0);
   border-radius: 8px;
-  background: var(--cfg-bg-card, #fff);
+  background: var(--cfg-bg);
   overflow: hidden;
 }
 .lb-result-head {
@@ -464,7 +464,7 @@ onBeforeUnmount(() => {
 .lb-question {
   flex: 1;
   font-size: 13px;
-  color: var(--cfg-text-primary, #0f172a);
+  color: var(--el-text-color-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -494,7 +494,7 @@ onBeforeUnmount(() => {
   padding: 22px 20px;
   border: 1px dashed var(--cfg-border, #e2e8f0);
   border-radius: 8px;
-  background: var(--cfg-bg-card, #fff);
+  background: var(--cfg-bg);
 }
 .lb-placeholder-title {
   margin: 0 0 6px;
@@ -541,7 +541,7 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 13px;
   font-weight: 600;
-  color: var(--cfg-text-primary, #0f172a);
+  color: var(--el-text-color-primary);
 }
 .lb-empty {
   font-size: 12px;
@@ -600,7 +600,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--cfg-text-primary, #0f172a);
+  color: var(--el-text-color-primary);
 }
 .lb-history-time {
   font-size: 11px;

@@ -33,7 +33,7 @@ const html = computed(() => {
 .md-content {
   font-size: 13.5px;
   line-height: 1.75;
-  color: var(--cfg-text-primary, #0f172a);
+  color: var(--el-text-color-primary);
   overflow-wrap: anywhere;
 }
 .md-content :deep(> :first-child) {

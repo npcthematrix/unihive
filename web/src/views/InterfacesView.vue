@@ -102,7 +102,7 @@
           <el-table-column label="接口" min-width="220">
             <template #default="{ row }">
               <div class="tool-name-line">
-                <span class="tool-name"><HighlightText :text="row.name" :query="appliedQuery" /></span>
+                <span class="tool-name" :title="row.name"><HighlightText :text="row.name" :query="appliedQuery" /></span>
                 <span class="tool-badges">
                   <el-tag v-if="row.dangerous" size="small" type="danger" effect="plain">
                     dangerous
@@ -667,12 +667,18 @@ onUnmounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .tool-name {
   font-weight: 600;
   font-family: 'JetBrains Mono', 'Consolas', monospace;
   font-size: 12.5px;
+  /* 长工具名在窄列里省略而不是被单元格硬切; 完整名称由 title 提供。 */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-badges {

@@ -146,16 +146,13 @@ body {
   --cfg-text-secondary: var(--el-text-color-regular, #606266);
 
   /*
-   * 兼容层 — 早期 panel (MappingPanel/ToolsPanel/StatsPanel/SyncPanel) 直接
-   * 引用的通用名。未声明时整条声明作废: chain-pill 透明无边框、card 透明、
-   * secondary 文本回退继承色。统一别名到 cfg token, 浅/暗主题跟随 EP 调色。
+   * 兼容层 — 早期 panel (MappingPanel/StatsPanel/SyncPanel) 直接引用的通用名。
+   * 未声明时整条声明作废: card 透明、secondary 文本回退继承色。统一别名到
+   * cfg token, 浅/暗主题跟随 EP 调色。
    */
   --bg: var(--cfg-bg);
   --border: var(--cfg-border);
   --card-bg: var(--cfg-bg);
-  --text-secondary: var(--cfg-text-secondary);
-  --primary: var(--el-color-primary);
-  --primary-soft: var(--el-color-primary-light-9);
 }
 
 /* ============================================================================
@@ -737,16 +734,6 @@ details[open] .cfg-section-toggle {
   .guide-card .el-card__body {
     padding: 14px 12px;
   }
-}
-
-/* ============================================================================
-   通用计数条 — MappingPanel / ToolsPanel 共用 "显示 N / M" 提示
-   ============================================================================ */
-
-.cfg-count {
-  font-size: 0.75rem;
-  color: var(--cfg-text-secondary);
-  margin-top: 4px;
 }
 
 /* ============================================================================
