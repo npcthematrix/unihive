@@ -24,9 +24,8 @@ account.session
 cookies.txt
 
 # Logs & runtime data — 目录整体默认忽略 (调试抓包 .sse/.out/.hdr/*.py 等产物
-# 一律不入库), 仅白名单放行明确需要跟踪的文件
+# 一律不入库)
 logs/*
-!logs/proxy-tab-verified.png
 data/
 
 # Session / planning artifacts (not part of the product)

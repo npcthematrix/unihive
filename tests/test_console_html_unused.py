@@ -1,7 +1,7 @@
 """Regression + coverage tests for the Vue console surface.
 
 2026-09-14 console rewrite: console.html is now a thin SPA shell (Vite-built
-index.html inlined) and console.js / console.css were archived. The console
+index.html inlined) and console.js / console.css were removed. The console
 UI lives entirely in web/src/views/*.vue; these tests assert that surface is
 intact so a Vue view getting accidentally removed during refactor doesn't
 silently degrade the console.
@@ -103,26 +103,19 @@ class TestConsoleHtmlIsThinShell:
         )
 
 
-class TestOldConsoleAssetsArchived:
-    """旧 console.js / console.css 必须已归档而非残留 (防止新版本误以为还在用)。"""
+class TestOldConsoleAssetsRemoved:
+    """旧 console.js / console.css 必须已从 static/console/ 移除, 防止新版本误以为还在用。
 
-    def test_old_console_js_archived(self):
-        archived = Path("archive/console-pre-vue-2026-09-14/console.js")
-        assert archived.is_file(), (
-            f"Old console.js not found at {archived}. The 2026-09-14 Vue "
-            f"migration should archive it before deleting static/console/console.js."
-        )
+    旧文件已随 2026-09-14 Vue 迁移删除, 需要时从 git 历史 (3d53d2b) 取回。
+    """
+
+    def test_old_console_js_removed(self):
         live = Path("static/console/console.js")
         assert not live.is_file(), (
             f"{live} still exists after the Vue migration; should be deleted."
         )
 
-    def test_old_console_css_archived(self):
-        archived = Path("archive/console-pre-vue-2026-09-14/console.css")
-        assert archived.is_file(), (
-            f"Old console.css not found at {archived}. The 2026-09-14 Vue "
-            f"migration should archive it before deleting static/console/console.css."
-        )
+    def test_old_console_css_removed(self):
         live = Path("static/console/console.css")
         assert not live.is_file(), (
             f"{live} still exists after the Vue migration; should be deleted."
